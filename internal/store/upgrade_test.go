@@ -28,8 +28,8 @@ func TestMigrateV3ToV4(t *testing.T) {
 	defer db.Close()
 
 	var v int
-	if err := db.sql.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != 4 {
-		t.Fatalf("user_version = %d (%v), want 4", v, err)
+	if err := db.sql.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil || v != schemaVersion {
+		t.Fatalf("user_version = %d (%v), want %d", v, err, schemaVersion)
 	}
 
 	var lpCount int

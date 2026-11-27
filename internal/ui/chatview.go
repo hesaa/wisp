@@ -105,12 +105,16 @@ type ChatView struct {
 	activePopup   *linkPopup        // open link/phone action popup, nil when closed
 	menu          *walk.Menu        // canvas context menu
 	dynActions    []*walk.Action    // dynamic link/phone items on the context menu
+	reactMenu     *walk.Action      // the React submenu, off for messages that take no reaction
+	reactActs     []*walk.Action    // its quickReactions items, the user's own one checked
 
 	onLoadPrevious    func()
 	onNeedMedia       func(store.Message)
 	onOpenMedia       func(store.Message)
 	onOpenInfo        func()
 	onReply           func(store.Message)
+	onReact           func(m store.Message, emoji string)
+	pickEmoji         func() (string, bool)
 	hasMessage        func(id string) bool
 	onNeedLinkPreview func(store.Message)
 	onOpenLink        func(url string)
@@ -334,6 +338,12 @@ func (v *ChatView) OnOpenMedia(fn func(store.Message)) { v.onOpenMedia = fn }
 // OnReply sets the handler of a reply started on a message: Ctrl+R on the focused one, Reply in
 // the context menu, or a double-click on a text bubble beside its text.
 func (v *ChatView) OnReply(fn func(store.Message)) { v.onReply = fn }
+
+// OnReact sets what reacting to a message does; emoji "" takes the user's reaction back.
+func (v *ChatView) OnReact(fn func(m store.Message, emoji string)) { v.onReact = fn }
+
+// SetEmojiPicker sets the picker the React menu's "More…" opens; ok is false when nothing was picked.
+func (v *ChatView) SetEmojiPicker(fn func() (emoji string, ok bool)) { v.pickEmoji = fn }
 
 // OnHasMessage sets the lookup of whether the open chat has message id stored, loaded or not: a click
 // on a reply's quote pages back to an unloaded original only when it has.
@@ -1029,6 +1039,9 @@ func (v *ChatView) describe(i int) string {
 	if m.FromMe && m.Status != "" {
 		item += ", " + m.Status
 	}
+	if b.reactText != "" {
+		item += ", reactions " + b.reactText
+	}
 	return item
 }
 
@@ -1510,8 +1523,63 @@ func (v *ChatView) buildMenu() error {
 			return err
 		}
 	}
+	if err := v.buildReactMenu(m); err != nil {
+		return err
+	}
 	v.canvas.SetContextMenu(m)
 	return nil
+}
+
+// quickReactions are the React menu's one-click emoji, as WhatsApp offers them.
+var quickReactions = []string{"👍", "❤️", "😂", "😮", "😢", "🙏"}
+
+// buildReactMenu adds the React submenu to m: the quick emoji, then the emoji picker.
+func (v *ChatView) buildReactMenu(m *walk.Menu) error {
+	sub, err := walk.NewMenu()
+	if err != nil {
+		return err
+	}
+	react := func(msg store.Message, emoji string) {
+		if emoji == ownReaction(&msg) {
+			emoji = "" // the same one again takes it back
+		}
+		if v.onReact != nil {
+			v.onReact(msg, emoji)
+		}
+	}
+	focused := func() (store.Message, bool) {
+		if i := v.focusIndex(); i >= 0 {
+			return v.msgs[i], true
+		}
+		return store.Message{}, false
+	}
+	add := func(text string, do func()) (*walk.Action, error) {
+		a := walk.NewAction()
+		a.Triggered().Attach(do)
+		return a, errors.Join(a.SetText(text), sub.Actions().Add(a))
+	}
+	for _, e := range quickReactions {
+		a, err := add(e, func() {
+			if msg, ok := focused(); ok {
+				react(msg, e)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		v.reactActs = append(v.reactActs, a)
+	}
+	if _, err := add("More…", func() {
+		if msg, ok := focused(); ok && v.pickEmoji != nil {
+			if e, ok := v.pickEmoji(); ok {
+				react(msg, e)
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	v.reactMenu = walk.NewMenuAction(sub)
+	return errors.Join(v.reactMenu.SetText("React"), m.Actions().Add(v.reactMenu))
 }
 
 // messageLinkPhoneSpans returns unique detected URLs and phone numbers on bubble b (capped for menus).
@@ -1554,9 +1622,14 @@ func (v *ChatView) refreshContextMenu(anchor win.POINT) {
 	if i < 0 {
 		return
 	}
-	b := v.lay.cache[v.msgs[i].ID]
+	msg, b := v.msgs[i], v.lay.cache[v.msgs[i].ID]
+	own := ownReaction(&msg)
+	for k, a := range v.reactActs {
+		logErr("react menu", a.SetChecked(quickReactions[k] == own))
+	}
+	logErr("react menu", v.reactMenu.SetEnabled(b.kind != kindSystem && msg.Type != "revoked"))
 	urls, phones := messageLinkPhoneSpans(b)
-	if len(urls) == 0 && len(phones) == 0 {
+	if len(urls) == 0 && len(phones) == 0 && len(msg.Reactions) == 0 {
 		return
 	}
 	addAction := func(a *walk.Action) {
@@ -1571,6 +1644,31 @@ func (v *ChatView) refreshContextMenu(anchor win.POINT) {
 		}
 		a.Triggered().Attach(fn)
 		addAction(a)
+	}
+	if len(msg.Reactions) > 0 { // who reacted, as plain (disabled) lines
+		addAction(walk.NewSeparatorAction())
+		// shortcut: lists the first reactMenuMax only; a dialog would show a big group's all
+		const reactMenuMax = 12
+		for k, r := range msg.Reactions {
+			who := "You"
+			if user, _, _ := strings.Cut(r.SenderJID, "@"); user != msg.AccountID {
+				who = v.lay.sender(r.SenderJID)
+			}
+			label := r.Emoji + "  " + who
+			if k == reactMenuMax {
+				label = fmt.Sprintf("and %d more", len(msg.Reactions)-k)
+			}
+			a := walk.NewAction()
+			if a.SetText(strings.ReplaceAll(label, "&", "&&")) == nil && a.SetEnabled(false) == nil {
+				addAction(a)
+			}
+			if k == reactMenuMax {
+				break
+			}
+		}
+	}
+	if len(urls) == 0 && len(phones) == 0 {
+		return
 	}
 	addAction(walk.NewSeparatorAction())
 	for _, u := range urls {
@@ -1750,7 +1848,7 @@ func (v *ChatView) paint(c *walk.Canvas, ub walk.Rectangle) error {
 	first, last := v.visible()
 	for i := first; i < last; i++ {
 		m, b, dy := &v.msgs[i], v.lay.cache[v.msgs[i].ID], v.screenY(i)
-		if b.hidden || dy+b.box.Height+s(3) <= ub.Y || dy-s(3) >= ub.Y+ub.Height {
+		if b.hidden || dy+b.height()+s(3) <= ub.Y || dy-s(3) >= ub.Y+ub.Height {
 			continue
 		}
 		if v.picked[m.ID] || m.ID == v.glow {
@@ -1789,7 +1887,7 @@ func (v *ChatView) paintPick(c *walk.Canvas, b bubble, dy int) error {
 	if err != nil {
 		return err
 	}
-	row := walk.Rectangle{Y: dy - s(2), Width: w, Height: b.box.Height + s(4)}
+	row := walk.Rectangle{Y: dy - s(2), Width: w, Height: b.height() + s(4)}
 	return errors.Join(c.FillRectanglePixels(tint, row), c.FillRectanglePixels(bar, walk.Rectangle{Width: s(3), Y: row.Y, Height: row.Height}))
 }
 
@@ -2022,6 +2120,14 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 	errs = append(errs, drawText(c, dpi, clock(m.Timestamp), metaPt, 0, secondary, at(b.time), rightText))
 	if icon, color, ok := tickFor(p, m.Status); ok && b.ticks.Width > 0 {
 		errs = append(errs, icons.Draw(c, icon, at(b.ticks), theme.Color(color)))
+	}
+	if b.reacts.Width > 0 { // a pill in the chat's colour ring, as if cut out of the bubble's edge
+		r := at(b.reacts)
+		ring := walk.Rectangle{X: r.X - s(2), Y: r.Y - s(2), Width: r.Width + s(4), Height: r.Height + s(4)}
+		errs = append(errs,
+			icons.FillRounded(c, ring, ring.Height/2, theme.Color(p.ChatBg)),
+			icons.FillRounded(c, r, r.Height/2, theme.Color(bubbleColor(p, false))),
+			drawText(c, dpi, b.reactText, namePt, 0, theme.Color(p.Text), r, centerText))
 	}
 	return errors.Join(errs...)
 }

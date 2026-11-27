@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 )
 
 const (
@@ -45,6 +46,15 @@ type Message struct {
 	// Link preview metadata (from ExtendedTextMessage or composer); empty when absent.
 	LinkURL, LinkCanonical, LinkTitle, LinkDesc string
 	LinkThumb                                   []byte
+	Reactions                                   []Reaction // current reactions, one per sender
+}
+
+// Reaction is one sender's emoji on a message. As an update (SetReactions), an empty Emoji removes
+// the sender's reaction.
+type Reaction struct {
+	ChatJID, MessageID string // only set on updates
+	SenderJID, Emoji   string
+	TS                 int64 // unix ms the sender reacted; only set on updates
 }
 
 // Chat is a sidebar row.
@@ -196,16 +206,25 @@ func (d *DB) GetMessage(accountID, chatJID, id string) (m Message, ok bool, err 
 
 const messageCols = `id, chat_jid, account_id, sender_jid, timestamp, message_type, body, media_path, status, from_me, media_meta,
 		wire_chat_jid, wire_sender_jid, expires_at, mentions, quoted_id, quoted_sender, quoted_body, quoted_type,
-		link_url, link_canonical, link_title, link_desc, link_thumb`
+		link_url, link_canonical, link_title, link_desc, link_thumb,
+		(SELECT group_concat(r.sender_jid || char(31) || r.emoji, char(30)) FROM reactions r
+			WHERE r.account_id = messages.account_id AND r.chat_jid = messages.chat_jid AND r.message_id = messages.id
+			AND r.emoji <> '')`
 
 func scanMessages(rows *sql.Rows) ([]Message, error) {
 	out := []Message{}
 	for rows.Next() {
 		var m Message
+		var reactions sql.NullString
 		if err := rows.Scan(&m.ID, &m.ChatJID, &m.AccountID, &m.SenderJID, &m.Timestamp, &m.Type, &m.Body, &m.MediaPath, &m.Status, &m.FromMe, &m.MediaMeta,
 			&m.WireChatJID, &m.WireSenderJID, &m.ExpiresAt, &m.Mentions, &m.QuotedID, &m.QuotedSender, &m.QuotedBody, &m.QuotedType,
-			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb); err != nil {
+			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &reactions); err != nil {
 			return nil, err
+		}
+		for r := range strings.SplitSeq(reactions.String, rowSep) {
+			if sender, emoji, ok := strings.Cut(r, fieldSep); ok {
+				m.Reactions = append(m.Reactions, Reaction{SenderJID: sender, Emoji: emoji})
+			}
 		}
 		out = append(out, m)
 	}
@@ -277,6 +296,37 @@ func (d *DB) ReviseMessage(accountID, chatJID, id, msgType, body string, link Li
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// SetReactions records reaction updates of accountID, each replacing its sender's reaction to its
+// message unless the stored one is newer. The message need not be stored (yet). It returns how
+// many changed.
+func (d *DB) SetReactions(accountID string, rs []Reaction) (int64, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	up, err := tx.Prepare(`INSERT INTO reactions (account_id, chat_jid, message_id, sender_jid, emoji, ts) VALUES (?,?,?,?,?,?)
+		ON CONFLICT DO UPDATE SET emoji = excluded.emoji, ts = excluded.ts
+		WHERE excluded.ts >= reactions.ts AND (excluded.emoji <> reactions.emoji OR excluded.ts > reactions.ts)`)
+	if err != nil {
+		return 0, err
+	}
+	defer up.Close()
+	var changed int64
+	for _, r := range rs {
+		res, err := up.Exec(accountID, r.ChatJID, r.MessageID, r.SenderJID, r.Emoji, r.TS)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		changed += n
+	}
+	return changed, tx.Commit()
 }
 
 // MarkChatRead marks all incoming messages in the chat as read.
@@ -550,3 +600,7 @@ func (d *DB) QueryMessageLogs(f MessageFilter) ([]Message, error) {
 	return out, rows.Err()
 }
 
+
+// Separators of the reactions column of messageCols: char(30) between reactions, char(31) between
+// a sender and their emoji.
+const rowSep, fieldSep = string(rune(30)), string(rune(31))

@@ -458,6 +458,15 @@ func (a *App) reply(m store.Message) {
 	a.bar.Focus()
 }
 
+// react sets the user's reaction to m of the open chat to emoji ("" takes it back). The bubble
+// follows when the manager stores it (whatsapp.ReactionEvent).
+func (a *App) react(m store.Message, emoji string) {
+	if a.locked || !replyAllowed(m, a.v.open, a.v.loaded) {
+		return
+	}
+	a.sendOff("Reaction not sent", func(ctx context.Context) error { return a.mgr.React(ctx, m, emoji) }, netTimeout, nil)
+}
+
 // replyAuthor names m's sender for the reply banner.
 func (a *App) replyAuthor(m store.Message) string {
 	if m.FromMe {

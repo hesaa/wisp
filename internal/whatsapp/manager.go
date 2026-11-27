@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -69,6 +70,8 @@ type (
 	PushNameEvent struct{ AccountID string }
 	// RevisedEvent: stored message ID in ChatJID was edited or deleted for everyone; reload it.
 	RevisedEvent struct{ AccountID, ChatJID, ID string }
+	// ReactionEvent: someone's reaction to message ID in ChatJID changed; reload it (it may not be stored).
+	ReactionEvent struct{ AccountID, ChatJID, ID string }
 	// HistorySyncEvent: a history-sync blob was stored; reload the account's chat list.
 	HistorySyncEvent struct{ AccountID string }
 	// ConnectionEvent: the account's connection state changed (State* constants).
@@ -131,6 +134,7 @@ type msgStore interface {
 	UpdateMessageStatus(accountID, chatJID string, ids []string, status string) error
 	MarkChatReadUntil(accountID, chatJID string, until int64) error
 	ReviseMessage(accountID, chatJID, id, msgType, body string, link store.LinkPreview) (bool, error)
+	SetReactions(accountID string, rs []store.Reaction) (int64, error)
 	MessageSender(accountID, chatJID, id string) (string, error)
 	SetMediaPath(accountID, chatJID, id, path string) error
 	UpsertPeople(accountID string, people []store.Person) error
@@ -348,6 +352,30 @@ func (m *Manager) SendTextWithPreview(ctx context.Context, accountID, chatJID, t
 	}
 	quote(msg, reply)
 	return m.send(ctx, cli, accountID, chat, msg, "", linkCanonical)
+}
+
+// React sets the account's reaction to the stored message msg to emoji ("" removes it) and stores it.
+func (m *Manager) React(ctx context.Context, msg store.Message, emoji string) error {
+	cli, err := m.client(msg.AccountID)
+	if err != nil {
+		return err
+	}
+	chat, err := types.ParseJID(msg.ChatJID)
+	if err != nil {
+		return err
+	}
+	key := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(msg.FromMe), ID: proto.String(msg.ID)}
+	if !msg.FromMe && chat.Server == types.GroupServer { // addressed the way it arrived, as quotes are
+		key.Participant = proto.String(cmp.Or(msg.WireSenderJID, msg.SenderJID))
+	}
+	ts := time.Now().UnixMilli()
+	if _, err := cli.SendMessage(ctx, chat, &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{
+		Key: key, Text: proto.String(emoji), SenderTimestampMS: proto.Int64(ts),
+	}}); err != nil {
+		return err
+	}
+	return m.setReactions(msg.AccountID, store.Reaction{ChatJID: msg.ChatJID, MessageID: msg.ID,
+		SenderJID: ownJID(msg.AccountID), Emoji: emoji, TS: ts})
 }
 
 // CheckPhones checks whether each phone number (in international format with leading "+") is
