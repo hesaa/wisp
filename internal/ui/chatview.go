@@ -1863,7 +1863,7 @@ func (v *ChatView) paint(c *walk.Canvas, ub walk.Rectangle) error {
 		}
 		if focused && m.ID == v.focus {
 			r := b.box
-			r = walk.Rectangle{X: r.X - s(3), Y: dy - s(3), Width: r.Width + s(6), Height: r.Height + s(6)}
+			r = walk.Rectangle{X: r.X - s(3), Y: dy - s(3), Width: r.Width + s(6), Height: b.height() + s(6)}
 			if err := focusRect(c, r, s(2), p.Text); err != nil {
 				return err
 			}
