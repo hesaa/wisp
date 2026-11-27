@@ -378,7 +378,9 @@ func (l *chatLayout) quoteLabels(m *store.Message) (sender, snippet string) {
 	if user, _, _ := strings.Cut(m.QuotedSender, "@"); m.AccountID == "" || user != m.AccountID {
 		sender = l.sender(m.QuotedSender)
 	}
-	snippet, _, _ = formatText(m.QuotedBody, nil) // *bold* and the like show without their markers
+	// the quote keeps no mention list: @<number> becomes a name when the directory knows the number
+	body, _ := rewriteMentions(m.QuotedBody, "", l.dir)
+	snippet, _, _ = formatText(body, nil) // *bold* and the like show without their markers
 	snippet = strings.Join(strings.Fields(snippet), " ")
 	if r := []rune(snippet); len(r) > quoteMaxLen {
 		snippet = string(r[:quoteMaxLen]) + "…"

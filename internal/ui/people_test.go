@@ -500,3 +500,19 @@ func TestRewriteMentionsHighlightsAtAll(t *testing.T) {
 		t.Errorf("with mentions: %q %v", text, spans)
 	}
 }
+
+func TestMentionOfANameStartingWithAt(t *testing.T) {
+	d := NewDirectory([]store.Person{{JID: "62811@s.whatsapp.net", FullName: "@hesaa"}})
+	if got, _ := rewriteMentions("hi @62811 ?", "62811@s.whatsapp.net", d); got != "hi @hesaa ?" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestQuoteCardResolvesMentions(t *testing.T) {
+	d := NewDirectory([]store.Person{{JID: "139818566701107@lid", PNJID: "62822@s.whatsapp.net", PushName: "Kaesar"}})
+	l := &chatLayout{dir: d}
+	_, snippet := l.quoteLabels(&store.Message{QuotedID: "q", QuotedSender: "x@s.whatsapp.net", QuotedBody: "cc @139818566701107 @999999"})
+	if snippet != "cc @Kaesar @999999" {
+		t.Fatalf("snippet %q", snippet)
+	}
+}

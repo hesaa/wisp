@@ -235,9 +235,10 @@ func (d *Directory) Name(jid, stored string) string {
 	return "Unknown"
 }
 
-// Mention returns Name(jid, "") without the leading ~.
+// Mention returns Name(jid, "") without the leading ~, nor an @ of its own (a name like "@hesaa"):
+// callers put the @ in front.
 func (d *Directory) Mention(jid string) string {
-	return strings.TrimPrefix(d.Name(jid, ""), "~")
+	return strings.TrimPrefix(strings.TrimPrefix(d.Name(jid, ""), "~"), "@")
 }
 
 func utf16RuneLen(r rune) int {
