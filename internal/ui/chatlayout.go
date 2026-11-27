@@ -289,6 +289,14 @@ type bubble struct {
 	reactText string
 }
 
+// chevron is the bubble's popup button, shown on hover in its top right corner; zero for none.
+func (b bubble) chevron(s func(int) int) walk.Rectangle {
+	if b.kind == kindSystem || b.hidden {
+		return walk.Rectangle{}
+	}
+	return walk.Rectangle{X: b.box.X + b.box.Width - s(24), Y: s(3), Width: s(20), Height: s(20)}
+}
+
 // height is how far the bubble reaches below its top, reaction chip included.
 func (b bubble) height() int { return max(b.box.Height, b.reacts.Y+b.reacts.Height) }
 

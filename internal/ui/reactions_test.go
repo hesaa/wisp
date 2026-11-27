@@ -82,3 +82,33 @@ func TestSnippetShowsANewerReaction(t *testing.T) {
 		t.Errorf("a new message kept the reaction: %q", got)
 	}
 }
+
+func TestMessagePopupModel(t *testing.T) {
+	m := store.Message{AccountID: "62811", Type: "text", Reactions: []store.Reaction{
+		{SenderJID: "62811@s.whatsapp.net", Emoji: "😂"}, {SenderJID: "62822@s.whatsapp.net", Emoji: "👍"},
+	}}
+	pm := messagePopupModel(m, bubble{kind: kindText}, func(jid string) string { return "Bob" })
+	var labels []string
+	for _, it := range pm.items {
+		labels = append(labels, it.label)
+	}
+	if got := strings.Join(labels, "|"); got != "Reply|Copy|Select|React|😂  You|👍  Bob" {
+		t.Fatalf("items %q", got)
+	}
+	if !pm.items[4].disabled || pm.own != "😂" || len(pm.bar) != len(quickReactions) {
+		t.Fatalf("model %+v", pm)
+	}
+	if it, ok := pm.barItem(1); !ok || it.action != popupReactWith || it.raw != quickReactions[1] {
+		t.Errorf("bar cell 1: %+v", it)
+	}
+	if it, ok := pm.barItem(len(quickReactions)); !ok || it.action != popupReact {
+		t.Errorf("bar +: %+v", it)
+	}
+	if _, ok := pm.barItem(len(quickReactions) + 1); ok {
+		t.Error("past the bar picked something")
+	}
+	m.Type, m.Reactions = "revoked", nil
+	if pm := messagePopupModel(m, bubble{kind: kindText}, nil); len(pm.bar) != 0 || len(pm.items) != 3 {
+		t.Errorf("a deleted message takes reactions: %+v", pm)
+	}
+}
