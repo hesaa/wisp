@@ -64,3 +64,37 @@ func TestReactionsReplaceRemoveAndIgnoreOlder(t *testing.T) {
 	}
 }
 
+
+func TestListChatsShowsANewerReaction(t *testing.T) {
+	db := openTest(t)
+	if err := db.InsertMessagesBatch(msgs(acct, "c", 2, false)); err != nil { // timestamps 1000, 1001
+		t.Fatal(err)
+	}
+	react := func(sender, emoji string, ts int64) {
+		t.Helper()
+		if _, err := db.SetReactions(acct, []Reaction{{ChatJID: "c", MessageID: "m0", SenderJID: sender, Emoji: emoji, TS: ts}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chat := func() Chat {
+		t.Helper()
+		chats, err := db.ListChats(acct)
+		if err != nil || len(chats) != 1 {
+			t.Fatalf("chats %+v err=%v", chats, err)
+		}
+		return chats[0]
+	}
+	react("b@x", "😮", 900_000) // older than the last message: not shown
+	if c := chat(); c.ReactEmoji != "" {
+		t.Fatalf("older reaction shown: %+v", c)
+	}
+	react(acct+"@s.whatsapp.net", "😴", 1_002_000)
+	c := chat()
+	if c.ReactEmoji != "😴" || !c.ReactFromMe || c.ReactType != "text" || c.ReactBody != "body 0" || c.Snippet != "body 1" || c.LastMessageTS != 1001 {
+		t.Fatalf("newer reaction: %+v", c)
+	}
+	react(acct+"@s.whatsapp.net", "", 1_003_000) // taken back: the message again
+	if c := chat(); c.ReactEmoji != "" {
+		t.Fatalf("removed reaction shown: %+v", c)
+	}
+}

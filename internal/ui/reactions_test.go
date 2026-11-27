@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	"wa-go/internal/store"
@@ -57,5 +58,27 @@ func TestReactionChipMakesRoomBelowTheBubble(t *testing.T) {
 	}
 	if a.cache["1"].box != in.box {
 		t.Errorf("a reaction changed the bubble itself: %+v vs %+v", a.cache["1"].box, in.box)
+	}
+}
+
+func TestSnippetShowsANewerReaction(t *testing.T) {
+	var d *Directory
+	c := store.Chat{JID: "62822@s.whatsapp.net", LastType: "text", Snippet: "later", ReactEmoji: "😴", ReactFromMe: true, ReactType: "text", ReactBody: "konten.com"}
+	if got := snippetLine(c, d); got != `You reacted 😴 to: "konten.com"` {
+		t.Errorf("own: %q", got)
+	}
+	c.ReactFromMe, c.ReactType = false, ""
+	if got := snippetLine(c, d); got != "Reacted 😴 to: a message" {
+		t.Errorf("partner, target not stored: %q", got)
+	}
+	c.JID, c.ReactSender, c.ReactType, c.ReactBody = "1@g.us", "62833@s.whatsapp.net", "image", ""
+	if got := snippetLine(c, d); got != `+62833 reacted 😴 to: "Photo"` {
+		t.Errorf("group member, photo: %q", got)
+	}
+	m := NewSidebarModel()
+	m.SetChats("62811", []store.Chat{c})
+	m.ApplyMessage(store.Message{AccountID: "62811", ChatJID: "1@g.us", ID: "n", Type: "text", Body: "new", Timestamp: 5, Status: store.StatusRead})
+	if got := snippetLine(m.chats[0], d); strings.Contains(got, "reacted") {
+		t.Errorf("a new message kept the reaction: %q", got)
 	}
 }

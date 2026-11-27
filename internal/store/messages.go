@@ -68,6 +68,11 @@ type Chat struct {
 	LastSender    string
 	LastFromMe    bool
 	LastMeta      []byte
+	// The newest reaction in the chat when it came after the last message (the list shows it then);
+	// ReactEmoji is "" for none. ReactType and ReactBody are of the message it reacts to, "" when
+	// that is not stored.
+	ReactEmoji, ReactSender, ReactType, ReactBody string
+	ReactFromMe                                   bool
 }
 
 // InsertMessagesBatch stores msgs in transactions of BatchSize rows. Messages already
@@ -487,7 +492,11 @@ func (d *DB) ListChats(accountID string) ([]Chat, error) {
 		COALESCE((SELECT from_me FROM messages m WHERE m.account_id = c.account_id AND m.chat_jid = c.jid
 			ORDER BY timestamp DESC, id DESC LIMIT 1), 0),
 		COALESCE((SELECT media_meta FROM messages m WHERE m.account_id = c.account_id AND m.chat_jid = c.jid
-			ORDER BY timestamp DESC, id DESC LIMIT 1), x'')
+			ORDER BY timestamp DESC, id DESC LIMIT 1), x''),
+		COALESCE((SELECT r.emoji || char(31) || r.sender_jid || char(31) || COALESCE(t.message_type, '') || char(31) || COALESCE(t.body, '')
+			FROM reactions r LEFT JOIN messages t ON t.account_id = r.account_id AND t.chat_jid = r.chat_jid AND t.id = r.message_id
+			WHERE r.account_id = c.account_id AND r.chat_jid = c.jid AND r.emoji <> '' AND r.ts >= c.last_message_ts * 1000
+			ORDER BY r.ts DESC LIMIT 1), '')
 		FROM chats c WHERE c.account_id = ? ORDER BY c.last_message_ts DESC, c.jid`, accountID)
 	if err != nil {
 		return nil, err
@@ -496,9 +505,14 @@ func (d *DB) ListChats(accountID string) ([]Chat, error) {
 	out := []Chat{}
 	for rows.Next() {
 		var c Chat
+		var react string
 		if err := rows.Scan(&c.JID, &c.Name, &c.LastMessageTS, &c.Snippet, &c.Unread,
-			&c.LastType, &c.LastSender, &c.LastFromMe, &c.LastMeta); err != nil {
+			&c.LastType, &c.LastSender, &c.LastFromMe, &c.LastMeta, &react); err != nil {
 			return nil, err
+		}
+		if f := strings.SplitN(react, fieldSep, 4); len(f) == 4 {
+			c.ReactEmoji, c.ReactSender, c.ReactType, c.ReactBody = f[0], f[1], f[2], f[3]
+			c.ReactFromMe = strings.HasPrefix(c.ReactSender, accountID+"@")
 		}
 		out = append(out, c)
 	}

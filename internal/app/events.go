@@ -34,6 +34,7 @@ func (a *App) handle(evt any) {
 		a.reloadList(e.AccountID) // the edited or deleted message may be the chat's snippet
 	case whatsapp.ReactionEvent:
 		a.reload(chatRef{e.AccountID, e.ChatJID}, []string{e.ID})
+		a.reloadList(e.AccountID) // the list shows the newest reaction
 	case whatsapp.ChatNamedEvent:
 		a.chat.Rename(e.AccountID, e.ChatJID, e.Name)
 	case whatsapp.PeopleEvent:
