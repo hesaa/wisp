@@ -11,6 +11,7 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
+	"wa-go/internal/store"
 	"wa-go/internal/theme"
 	"wa-go/internal/ui/icons"
 )
@@ -50,9 +51,10 @@ type attachPreview struct {
 // previewAttachments shows items in a modal dialog over owner. It returns the files still listed
 // when it closed, with their captions, and whether Send was chosen. Files that cannot be sent say
 // why and are left out. Enter sends; Esc or the cross closes, after asking; in the strip Left and
-// Right choose a file, Delete (or the cross on its tile) takes it out and Insert adds more.
-func previewAttachments(owner walk.Form, p theme.Palette, items []attachItem) ([]attachItem, bool, error) {
-	v, err := buildAttachPreview(owner, p, items)
+// Right choose a file, Delete (or the cross on its tile) takes it out and Insert adds more. reply,
+// when not nil, is the message the files answer, by author, shown over the caption.
+func previewAttachments(owner walk.Form, p theme.Palette, items []attachItem, reply *store.Message, author string) ([]attachItem, bool, error) {
+	v, err := buildAttachPreview(owner, p, items, reply, author)
 	if err != nil {
 		return items, false, err
 	}
@@ -63,7 +65,7 @@ func previewAttachments(owner walk.Form, p theme.Palette, items []attachItem) ([
 }
 
 // buildAttachPreview makes the preview dialog, not yet shown.
-func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem) (v *attachPreview, err error) {
+func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem, reply *store.Message, author string) (v *attachPreview, err error) {
 	dlg, err := walk.NewDialogWithFixedSize(owner)
 	if err != nil {
 		return nil, err
@@ -96,6 +98,12 @@ func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem) (v
 	})
 	if err := fillRest(dlg, v.stage); err != nil {
 		return nil, err
+	}
+
+	if reply != nil {
+		if err := v.replyRow(*reply, author); err != nil {
+			return nil, err
+		}
 	}
 
 	row, err := k.newRow(dlg, fieldH)
@@ -208,6 +216,35 @@ func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem) (v
 	dlg.SendMessage(win.WM_CHANGEUISTATE, win.UIS_INITIALIZE, 0)
 	logErr("attachment preview title bar", titleBar(dlg, isDark(p)))
 	return v, nil
+}
+
+// replyRow adds the "Replying to" card for m over the caption, lined up with its field.
+func (v *attachPreview) replyRow(m store.Message, author string) error {
+	row, err := v.k.newRow(v.dlg, replyBannerH)
+	if err != nil {
+		return err
+	}
+	var card *walk.CustomWidget
+	if _, err := walk.NewHSpacerFixed(row, 72); err != nil {
+		return err
+	}
+	if card, err = newCanvas(row, func(c *walk.Canvas, _ walk.Rectangle) error {
+		r, dpi := card.ClientBoundsPixels(), card.DPI()
+		bg, err := brushFor(v.k.pal.Header)
+		if err != nil {
+			return err
+		}
+		return errors.Join(c.FillRectanglePixels(bg, r), paintReplyQuote(c, v.k.pal, dpi, r.Width, m, author))
+	}); err != nil {
+		return err
+	}
+	v.k.canvases = append(v.k.canvases, card)
+	if err := errors.Join(card.SetMinMaxSize(walk.Size{Height: replyBannerH - 6}, walk.Size{Height: replyBannerH - 6}),
+		fillRest(row, card)); err != nil {
+		return err
+	}
+	_, err = walk.NewHSpacerFixed(row, 72)
+	return err
 }
 
 func inRect(r walk.Rectangle, p walk.Point) bool {

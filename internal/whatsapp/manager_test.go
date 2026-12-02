@@ -1495,6 +1495,22 @@ func TestOutboundReplyContextInfo(t *testing.T) {
 	if got := fa.sent[1].GetExtendedTextMessage().GetContextInfo().GetQuotedMessage().GetImageMessage().GetCaption(); got != "cat" {
 		t.Fatalf("quoted image caption = %q", got)
 	}
+
+	// A picture sent as a reply carries the quote too.
+	png := filepath.Join(t.TempDir(), "photo.png")
+	if err := os.WriteFile(png, []byte("png bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	img, err := m.SendMedia(ctx, acctA, alice.String(), png, "", reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ci := fa.sent[2].GetImageMessage().GetContextInfo(); ci.GetStanzaID() != "in1" || ci.GetQuotedMessage().GetConversation() != "hi" {
+		t.Fatalf("image context info = %v", ci)
+	}
+	if img.QuotedID != "in1" || img.QuotedBody != "hi" {
+		t.Fatalf("stored image reply = %+v", img)
+	}
 }
 
 func TestOutboundMentionAllExpansion(t *testing.T) {
