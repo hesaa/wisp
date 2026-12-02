@@ -104,6 +104,9 @@ func (m *Manager) newClient(dev *wastore.Device) *whatsmeow.Client {
 	// A message whose handler failed is not acked, so WhatsApp redelivers it; the buffer lets
 	// whatsmeow decrypt it again (the signal session has already moved on).
 	cli.EnableDecryptedEventBuffer = true
+	// A full app-state sync (after pairing, the archive resync) sends its events too: chats' archive
+	// state reaches the store only through events.Archive.
+	cli.EmitAppStateEventsOnFullSync = true
 	// Held here, not read from dev.ID: whatsmeow clears dev.ID on a remote logout,
 	// possibly before the LoggedOut event reaches us.
 	var id atomic.Value
@@ -376,8 +379,9 @@ func (m *Manager) setArchived(id, chat string, archived bool) error {
 }
 
 // archiveSyncedKey marks an account whose archived chats were fetched once: app state synced before
-// archiving was handled never sends those Archive events again, so a full resync replays them.
-const archiveSyncedKey = "whatsapp.archive_synced"
+// archiving was handled never sends those Archive events again, so a full resync replays them. v2:
+// the first resync ran before full syncs sent events, and archived nothing.
+const archiveSyncedKey = "whatsapp.archive_synced_v2"
 
 func (m *Manager) syncArchivedOnce(ctx context.Context, id string, cli waClient) {
 	if _, done, err := m.store.GetSetting(id, archiveSyncedKey); err != nil || done {

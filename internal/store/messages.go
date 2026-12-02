@@ -507,7 +507,8 @@ func (d *DB) ListChats(accountID string) ([]Chat, error) {
 			WHERE r.account_id = c.account_id AND r.chat_jid = c.jid AND r.emoji <> '' AND r.ts >= c.last_message_ts * 1000
 			ORDER BY r.ts DESC LIMIT 1), ''),
 		c.archived
-		FROM chats c WHERE c.account_id = ? ORDER BY c.last_message_ts DESC, c.jid`, accountID)
+		FROM chats c WHERE c.account_id = ? AND NOT (c.archived AND c.last_message_ts = 0) -- archived, never a message here
+		ORDER BY c.last_message_ts DESC, c.jid`, accountID)
 	if err != nil {
 		return nil, err
 	}

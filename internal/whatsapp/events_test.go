@@ -352,6 +352,9 @@ func TestArchiveFromAnotherDevice(t *testing.T) {
 	m.AddListener(func(e any) { got = append(got, e) })
 	ctx := context.Background()
 	alice := types.NewJID("628111", types.DefaultUserServer)
+	if _, err := db.InsertMessage(store.Message{AccountID: acctA, ChatJID: alice.String(), ID: "m1", Timestamp: 100, Type: "text", Body: "hi"}); err != nil {
+		t.Fatal(err) // archived chats without messages are not listed
+	}
 	for _, archived := range []bool{true, false} {
 		evt := &events.Archive{JID: alice, Action: &waSyncAction.ArchiveChatAction{Archived: proto.Bool(archived)}}
 		if err := m.handleEvent(ctx, acctA, fa, evt); err != nil {

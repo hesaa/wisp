@@ -729,6 +729,9 @@ func TestSetArchivedSurvivesNewMessages(t *testing.T) {
 	if err := db.SetArchived(acct, "c1", true); err != nil { // before any message: creates the chat
 		t.Fatal(err)
 	}
+	if chats, err := db.ListChats(acct); err != nil || len(chats) != 0 {
+		t.Fatalf("chats = %+v (%v): an archived chat without messages is not listed", chats, err)
+	}
 	if _, err := db.InsertMessage(Message{ID: "m1", ChatJID: "c1", AccountID: acct, Timestamp: 100, Type: "text", Body: "hi"}); err != nil {
 		t.Fatal(err)
 	}
