@@ -66,7 +66,7 @@ func selfOnlyReceipts(v string, err error) bool { return err != nil || !receipts
 func typingOn(ghost, appearOffline string) bool { return ghost != "true" && appearOffline != "true" }
 
 // listToReload names the account whose chat list (and unread total) evt changed behind the screen's
-// back: messages read on another of the user's devices, a chat named. ok is false for other events.
+// back: messages read on another of the user's devices, a chat named or (un)archived. ok is false for other events.
 func listToReload(evt any) (acct string, ok bool) {
 	switch e := evt.(type) {
 	case whatsapp.ReceiptEvent:
@@ -74,6 +74,8 @@ func listToReload(evt any) (acct string, ok bool) {
 	case whatsapp.ChatReadEvent:
 		return e.AccountID, true
 	case whatsapp.ChatNamedEvent:
+		return e.AccountID, true
+	case whatsapp.ChatArchivedEvent: // the list and the unread total (archived chats don't count)
 		return e.AccountID, true
 	}
 	return "", false

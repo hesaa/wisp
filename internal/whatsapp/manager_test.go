@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -113,6 +114,12 @@ func (f *fakeClient) GetUserInfo(_ context.Context, jids []types.JID) (map[types
 		}
 	}
 	return out, nil
+}
+
+func (f *fakeClient) SendAppState(context.Context, appstate.PatchInfo) error { return nil }
+
+func (f *fakeClient) FetchAppState(context.Context, appstate.WAPatchName, bool, bool) error {
+	return nil
 }
 
 func (f *fakeClient) IsOnWhatsApp(_ context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error) {

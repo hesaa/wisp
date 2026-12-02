@@ -45,7 +45,8 @@ const (
 	IconCopy
 	IconExternal
 	IconChevronDown
-	IconReply // curved arrow back: reply to a message
+	IconReply   // curved arrow back: reply to a message
+	IconArchive // box with a down arrow: archived chats
 )
 
 const (
@@ -161,6 +162,11 @@ var definitions = map[Icon][]op{
 	},
 	IconChevronDown: {poly(5, 9, 12, 16, 19, 9)},
 	IconReply:       {poly(9, 5, 4, 10, 9, 15), poly(4, 10, 13, 10, 17, 11, 19.5, 13.5, 20.5, 17, 20.5, 19)},
+	IconArchive: {
+		poly(3.5, 4, 20.5, 4, 20.5, 8, 3.5, 8, 3.5, 4),
+		poly(5, 8, 5, 20, 19, 20, 19, 8),
+		poly(12, 10.5, 12, 16.5), poly(9.5, 14, 12, 16.5, 14.5, 14),
+	},
 }
 
 func speaker() op { return poly(3, 9.5, 7, 9.5, 12, 5, 12, 19, 7, 14.5, 3, 14.5, 3, 9.5) }

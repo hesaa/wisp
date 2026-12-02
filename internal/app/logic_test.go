@@ -568,6 +568,7 @@ func TestListToReload(t *testing.T) {
 		{whatsapp.ReceiptEvent{AccountID: acctB, Status: store.StatusDelivered, FromMe: true}, acctB, false},
 		{whatsapp.ChatReadEvent{AccountID: acctB, ChatJID: alice}, acctB, true},
 		{whatsapp.ChatNamedEvent{AccountID: acctA, ChatJID: "1@g.us", Name: "Team"}, acctA, true},
+		{whatsapp.ChatArchivedEvent{AccountID: acctA, ChatJID: alice, Archived: true}, acctA, true},
 		{whatsapp.HistorySyncEvent{AccountID: acctA}, "", false}, // loadChats handles it
 	} {
 		if acct, ok := listToReload(c.evt); ok != c.ok || (ok && acct != c.acct) {

@@ -73,6 +73,7 @@ type Chat struct {
 	// that is not stored.
 	ReactEmoji, ReactSender, ReactType, ReactBody string
 	ReactFromMe                                   bool
+	Archived                                      bool
 }
 
 // InsertMessagesBatch stores msgs in transactions of BatchSize rows. Messages already
@@ -423,6 +424,14 @@ func (d *DB) UpsertChat(accountID, jid, name string, lastMessageTS int64) error 
 	return err
 }
 
+// SetArchived records whether a chat is archived, creating the chat if needed (the archive state
+// can arrive before its messages).
+func (d *DB) SetArchived(accountID, jid string, archived bool) error {
+	_, err := d.sql.Exec(`INSERT INTO chats (account_id, jid, archived) VALUES (?,?,?)
+		ON CONFLICT(account_id, jid) DO UPDATE SET archived = excluded.archived`, accountID, jid, archived)
+	return err
+}
+
 // NameChatIfUnnamed names a chat (creating it if needed) only when it has no name yet; for weak
 // names such as push names, which must not replace a better one.
 func (d *DB) NameChatIfUnnamed(accountID, jid, name string) error {
@@ -496,7 +505,8 @@ func (d *DB) ListChats(accountID string) ([]Chat, error) {
 		COALESCE((SELECT r.emoji || char(31) || r.sender_jid || char(31) || COALESCE(t.message_type, '') || char(31) || COALESCE(t.body, '')
 			FROM reactions r LEFT JOIN messages t ON t.account_id = r.account_id AND t.chat_jid = r.chat_jid AND t.id = r.message_id
 			WHERE r.account_id = c.account_id AND r.chat_jid = c.jid AND r.emoji <> '' AND r.ts >= c.last_message_ts * 1000
-			ORDER BY r.ts DESC LIMIT 1), '')
+			ORDER BY r.ts DESC LIMIT 1), ''),
+		c.archived
 		FROM chats c WHERE c.account_id = ? ORDER BY c.last_message_ts DESC, c.jid`, accountID)
 	if err != nil {
 		return nil, err
@@ -507,7 +517,7 @@ func (d *DB) ListChats(accountID string) ([]Chat, error) {
 		var c Chat
 		var react string
 		if err := rows.Scan(&c.JID, &c.Name, &c.LastMessageTS, &c.Snippet, &c.Unread,
-			&c.LastType, &c.LastSender, &c.LastFromMe, &c.LastMeta, &react); err != nil {
+			&c.LastType, &c.LastSender, &c.LastFromMe, &c.LastMeta, &react, &c.Archived); err != nil {
 			return nil, err
 		}
 		if f := strings.SplitN(react, fieldSep, 4); len(f) == 4 {
@@ -613,7 +623,6 @@ func (d *DB) QueryMessageLogs(f MessageFilter) ([]Message, error) {
 	}
 	return out, rows.Err()
 }
-
 
 // Separators of the reactions column of messageCols: char(30) between reactions, char(31) between
 // a sender and their emoji.

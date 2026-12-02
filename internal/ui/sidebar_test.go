@@ -456,3 +456,46 @@ func TestSidebarModelDrafts(t *testing.T) {
 	}
 }
 
+func TestArchiveViewAndChips(t *testing.T) {
+	m := NewSidebarModel()
+	chats := sampleChats()
+	chats[2].Archived, chats[2].Unread = true, 4 // Family: archived, unread
+	m.SetChats(acctA, chats)
+
+	if got := jids(m.Rows()); !slices.Equal(got, []string{alice, bob}) {
+		t.Fatalf("main list = %v, want alice, bob (Family archived)", got)
+	}
+	if u, g, a, au := m.Counts(); u != 1 || g != 0 || a != 1 || au != 1 {
+		t.Fatalf("Counts = %d %d %d %d, want 1 0 1 1", u, g, a, au)
+	}
+	if m.Unread() != 2 || m.UnreadChats() != 1 {
+		t.Fatalf("Unread %d UnreadChats %d: archived chats must not count", m.Unread(), m.UnreadChats())
+	}
+	m.SetFilter("din") // a search finds archived chats too
+	if got := jids(m.Rows()); !slices.Equal(got, []string{group}) {
+		t.Fatalf("search = %v, want the archived Family", got)
+	}
+	m.SetFilter("")
+
+	m.SetChip(ChipUnread)
+	if got := jids(m.Rows()); !slices.Equal(got, []string{bob}) {
+		t.Fatalf("Unread chip = %v, want bob", got)
+	}
+	m.SetChip(ChipGroups)
+	if len(m.Rows()) != 0 {
+		t.Fatalf("Groups chip = %v, want none (the only group is archived)", jids(m.Rows()))
+	}
+
+	m.ShowArchived(true)
+	if got := jids(m.Rows()); !slices.Equal(got, []string{group}) {
+		t.Fatalf("archive = %v, want Family", got)
+	}
+	m.SetArchived(group, false)
+	if len(m.Rows()) != 0 {
+		t.Fatalf("archive after unarchiving = %v, want empty", jids(m.Rows()))
+	}
+	m.ShowArchived(false)
+	if got := jids(m.Rows()); !slices.Equal(got, []string{group}) {
+		t.Fatalf("Groups chip after unarchiving = %v, want Family", got)
+	}
+}

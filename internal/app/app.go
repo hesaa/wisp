@@ -42,6 +42,7 @@ type Backend interface {
 	SendText(ctx context.Context, accountID, chatJID, text string, reply *store.Message, mentions []string) (store.Message, error)
 	SendTextWithPreview(ctx context.Context, accountID, chatJID, text string, reply *store.Message, mentions []string, preview *whatsapp.LinkPreview) (store.Message, error)
 	React(ctx context.Context, msg store.Message, emoji string) error
+	Archive(ctx context.Context, accountID, chatJID string, archive bool, lastTS int64) error
 	CheckPhones(ctx context.Context, accountID string, phones []string) (map[string]whatsapp.PhoneStatus, error)
 	SendMedia(ctx context.Context, accountID, chatJID, path, caption string, reply *store.Message) (store.Message, error)
 	SendGIF(ctx context.Context, accountID, chatJID, mp4Path string, preview []byte, w, h int) (store.Message, error)
@@ -343,6 +344,13 @@ func (a *App) build() error {
 	a.side.OnChatSelected(func(jid string) { a.openChat(a.v.active, jid, "") })
 	a.side.OnStorySelected(a.openStory)
 	a.side.OnNewChat(a.newChat)
+	a.side.OnArchive(func(c store.Chat, archive bool) {
+		acct, what := a.v.active, "Chat not archived"
+		if !archive {
+			what = "Chat not unarchived"
+		}
+		a.sendOff(what, func(ctx context.Context) error { return a.mgr.Archive(ctx, acct, c.JID, archive, c.LastMessageTS) }, netTimeout, nil)
+	})
 	a.chat.OnLoadPrevious(a.loadPrevious)
 	a.chat.OnNeedMedia(a.needMedia)
 	a.chat.OnOpenMedia(a.openMedia)

@@ -811,7 +811,11 @@ func (a *App) setGroupNotMember(c chatRef) {
 	}
 	go func() {
 		hasSystem := false
+		now := time.Now().Unix()
 		if msgs, err := a.db.GetChatMessages(c.acct, c.jid, 0); err == nil {
+			if len(msgs) > 0 { // newest first: the notice goes last without moving the chat up the list
+				now = msgs[0].Timestamp
+			}
 			for _, m := range msgs {
 				if m.Type == "system" && (strings.Contains(m.Body, "removed you") || strings.Contains(m.Body, "no longer a member") || strings.Contains(m.Body, "You left")) {
 					hasSystem = true
@@ -820,17 +824,8 @@ func (a *App) setGroupNotMember(c chatRef) {
 			}
 		}
 		if !hasSystem {
-			remover := "Jun - HollaTeam"
-			if people, err := a.db.People(c.acct); err == nil {
-				for _, p := range people {
-					if strings.Contains(p.PushName, "Jun") || strings.Contains(p.FullName, "Jun") {
-						remover = cmp.Or(p.PushName, p.FullName)
-						break
-					}
-				}
-			}
-			notice := fmt.Sprintf("~ %s removed you", remover)
-			now := time.Now().Unix()
+			// who removed the user and when is unknown here (the GroupInfo event, which knows, wrote no notice)
+			notice := store.NotMemberNotice
 			sysMsg := store.Message{
 				AccountID: c.acct,
 				ChatJID:   c.jid,

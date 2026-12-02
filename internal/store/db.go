@@ -9,7 +9,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 5
+const schemaVersion = 7
 
 // unread_count is deliberately not stored on chats: it is derived from messages,
 // so it cannot drift from the data.
@@ -85,7 +85,7 @@ CREATE TABLE link_previews (
 	fetched_at INTEGER NOT NULL DEFAULT 0
 );`
 
-// One row per sender per message: their current reaction, newest by ts (unix ms). An emoji of ''
+// One row per sender per message: their current reaction, newest by ts (unix ms). An emoji of ”
 // is a removal, kept so an older reaction arriving late cannot bring it back.
 const schemaV5 = `
 CREATE TABLE reactions (
@@ -97,6 +97,24 @@ CREATE TABLE reactions (
 	ts         INTEGER NOT NULL,
 	PRIMARY KEY (account_id, chat_jid, message_id, sender_jid)
 );`
+
+// Additive: a chat is archived when WhatsApp's app state says so (synced with the phone).
+const schemaV6 = `ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`
+
+// NotMemberNotice is the system notice of a group the user is no longer in, when who removed them is unknown.
+const NotMemberNotice = "You're no longer a member of this group"
+
+// Data fix: an older build made up "~ Jun - HollaTeam removed you" notices, stamped when the chat was
+// opened. They become the plain notice, dated at the chat's newest real message, and their chats go
+// back to that time.
+const schemaV7 = `
+UPDATE messages SET body = 'You''re no longer a member of this group',
+	timestamp = COALESCE((SELECT MAX(o.timestamp) FROM messages o WHERE o.account_id = messages.account_id
+		AND o.chat_jid = messages.chat_jid AND o.message_type <> 'system'), timestamp)
+WHERE message_type = 'system' AND body = '~ Jun - HollaTeam removed you';
+UPDATE chats SET last_message_ts = (SELECT MAX(m.timestamp) FROM messages m WHERE m.account_id = chats.account_id AND m.chat_jid = chats.jid)
+WHERE EXISTS (SELECT 1 FROM messages m WHERE m.account_id = chats.account_id AND m.chat_jid = chats.jid
+	AND m.message_type = 'system' AND m.body = 'You''re no longer a member of this group');`
 
 // DB wraps the SQLite handle.
 type DB struct{ sql *sql.DB }
@@ -161,6 +179,16 @@ func (d *DB) migrate() error {
 	}
 	if v < 5 {
 		if _, err := tx.Exec(schemaV5); err != nil {
+			return err
+		}
+	}
+	if v < 6 {
+		if _, err := tx.Exec(schemaV6); err != nil {
+			return err
+		}
+	}
+	if v < 7 {
+		if _, err := tx.Exec(schemaV7); err != nil {
 			return err
 		}
 	}
