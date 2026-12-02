@@ -9,7 +9,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 // unread_count is deliberately not stored on chats: it is derived from messages,
 // so it cannot drift from the data.
@@ -85,7 +85,7 @@ CREATE TABLE link_previews (
 	fetched_at INTEGER NOT NULL DEFAULT 0
 );`
 
-// One row per sender per message: their current reaction, newest by ts (unix ms). An emoji of ''
+// One row per sender per message: their current reaction, newest by ts (unix ms). An emoji of ”
 // is a removal, kept so an older reaction arriving late cannot bring it back.
 const schemaV5 = `
 CREATE TABLE reactions (
@@ -97,6 +97,9 @@ CREATE TABLE reactions (
 	ts         INTEGER NOT NULL,
 	PRIMARY KEY (account_id, chat_jid, message_id, sender_jid)
 );`
+
+// Additive: a chat is archived when WhatsApp's app state says so (synced with the phone).
+const schemaV6 = `ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`
 
 // DB wraps the SQLite handle.
 type DB struct{ sql *sql.DB }
@@ -161,6 +164,11 @@ func (d *DB) migrate() error {
 	}
 	if v < 5 {
 		if _, err := tx.Exec(schemaV5); err != nil {
+			return err
+		}
+	}
+	if v < 6 {
+		if _, err := tx.Exec(schemaV6); err != nil {
 			return err
 		}
 	}

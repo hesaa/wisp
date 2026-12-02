@@ -170,7 +170,6 @@ func TestGroupInfoUserRemovedCreatesSystemMessage(t *testing.T) {
 	}
 }
 
-
 func TestUnnamedGroupNamedOnceFromWhatsApp(t *testing.T) {
 	m, db := newTestManager(t)
 	group := types.NewJID("120363000000000002", types.GroupServer)
@@ -343,4 +342,27 @@ func TestLogReceivedMessage(t *testing.T) {
 
 	rm := &waE2E.Message{ReactionMessage: &waE2E.ReactionMessage{Text: proto.String("👍")}}
 	logReceivedMessage(acctA, info, alice, "", rm)
+}
+
+func TestArchiveFromAnotherDevice(t *testing.T) {
+	m, db := newTestManager(t)
+	fa := &fakeClient{}
+	m.add(acctA, fa)
+	var got []any
+	m.AddListener(func(e any) { got = append(got, e) })
+	ctx := context.Background()
+	alice := types.NewJID("628111", types.DefaultUserServer)
+	for _, archived := range []bool{true, false} {
+		evt := &events.Archive{JID: alice, Action: &waSyncAction.ArchiveChatAction{Archived: proto.Bool(archived)}}
+		if err := m.handleEvent(ctx, acctA, fa, evt); err != nil {
+			t.Fatal(err)
+		}
+		if ev, ok := got[len(got)-1].(ChatArchivedEvent); !ok || ev.ChatJID != alice.String() || ev.Archived != archived {
+			t.Fatalf("archive event %#v, want archived=%t", got[len(got)-1], archived)
+		}
+		chats, err := db.ListChats(acctA)
+		if err != nil || len(chats) != 1 || chats[0].Archived != archived {
+			t.Fatalf("chats %+v (%v), want alice archived=%t", chats, err, archived)
+		}
+	}
 }

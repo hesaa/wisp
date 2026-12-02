@@ -28,7 +28,9 @@ type SidebarModel struct {
 	account  string
 	chats    []store.Chat
 	query    string       // lower-cased filter
-	rows     []store.Chat // chats matching query; the chats slice itself when there is no filter
+	rows     []store.Chat // chats shown: the view's chats matching query and chip
+	archived bool         // showing the archived chats, not the main list
+	chip     Chip         // main-list filter chip
 	selected string
 	redraw   func(top bool) // set by the Sidebar; top: scroll back to the first row
 	dir      *Directory
@@ -64,6 +66,7 @@ func (m *SidebarModel) SetChats(accountID string, chats []store.Chat) {
 	m.account = accountID
 	if switched {
 		m.selected = ""
+		m.archived, m.chip = false, ChipAll
 		m.drafts = nil
 		m.draftTS = nil
 	}
@@ -137,6 +140,72 @@ func (m *SidebarModel) sortChats() {
 	})
 }
 
+// Chip is a filter chip over the main chat list.
+type Chip int
+
+const (
+	ChipAll Chip = iota
+	ChipUnread
+	ChipGroups
+)
+
+func isGroup(jid string) bool { return strings.HasSuffix(jid, "@g.us") }
+
+// keeps reports whether chip shows c.
+func (ch Chip) keeps(c store.Chat) bool {
+	switch ch {
+	case ChipUnread:
+		return c.Unread > 0
+	case ChipGroups:
+		return isGroup(c.JID)
+	}
+	return true
+}
+
+// SetChip filters the main list by chip.
+func (m *SidebarModel) SetChip(ch Chip) {
+	m.chip = ch
+	m.changed(true)
+}
+
+func (m *SidebarModel) Chip() Chip { return m.chip }
+
+// ShowArchived switches between the archived chats (true) and the main list.
+func (m *SidebarModel) ShowArchived(on bool) {
+	m.archived = on
+	m.changed(true)
+}
+
+func (m *SidebarModel) Archived() bool { return m.archived }
+
+// SetArchived records that jid was archived or unarchived.
+func (m *SidebarModel) SetArchived(jid string, archived bool) {
+	if i := slices.IndexFunc(m.chats, func(c store.Chat) bool { return c.JID == jid }); i >= 0 && m.chats[i].Archived != archived {
+		m.chats[i].Archived = archived
+		m.changed(false)
+	}
+}
+
+// Counts gives the main list's chip badges (unread chats, groups with unread messages) and the
+// archive's chats and unread chats.
+func (m *SidebarModel) Counts() (unread, unreadGroups, archived, archivedUnread int) {
+	for _, c := range m.chats {
+		switch {
+		case c.Archived:
+			archived++
+			if c.Unread > 0 {
+				archivedUnread++
+			}
+		case c.Unread > 0:
+			unread++
+			if isGroup(c.JID) {
+				unreadGroups++
+			}
+		}
+	}
+	return
+}
+
 // SetFilter keeps only chats whose name (or number, for unnamed chats) or last message contains q,
 // ignoring case.
 func (m *SidebarModel) SetFilter(q string) {
@@ -190,37 +259,44 @@ func (m *SidebarModel) Select(jid string) {
 	}
 }
 
-// Unread is the account's unread total, for the rail badge.
+// Unread is the account's unread total, for the rail badge; archived chats don't count, as in WhatsApp.
 func (m *SidebarModel) Unread() int {
 	n := 0
 	for _, c := range m.chats {
-		n += c.Unread
+		if !c.Archived {
+			n += c.Unread
+		}
 	}
 	return n
 }
 
-// UnreadChats is the number of chats with at least one unread message.
+// UnreadChats is the number of unarchived chats with at least one unread message.
 func (m *SidebarModel) UnreadChats() int {
 	n := 0
 	for _, c := range m.chats {
-		if c.Unread > 0 {
+		if c.Unread > 0 && !c.Archived {
 			n++
 		}
 	}
 	return n
 }
 
+// changed rebuilds the rows: the archive shows archived chats only; the main list shows the chip's
+// chats, unarchived ones unless searching (a search finds archived chats too, as in WhatsApp).
 func (m *SidebarModel) changed(top bool) {
-	m.rows = m.chats
-	if m.query != "" {
-		m.rows = nil
-		for _, c := range m.chats {
+	m.rows = nil
+	for _, c := range m.chats {
+		if m.archived && !c.Archived || !m.archived && (!m.chip.keeps(c) || c.Archived && m.query == "") {
+			continue
+		}
+		if m.query != "" {
 			matchDraft := m.drafts != nil && strings.Contains(strings.ToLower(m.drafts[c.JID]), m.query)
-			if strings.Contains(strings.ToLower(m.displayName(c)), m.query) ||
-				strings.Contains(strings.ToLower(snippetLine(c, m.dir)), m.query) || matchDraft {
-				m.rows = append(m.rows, c)
+			if !strings.Contains(strings.ToLower(m.displayName(c)), m.query) &&
+				!strings.Contains(strings.ToLower(snippetLine(c, m.dir)), m.query) && !matchDraft {
+				continue
 			}
 		}
+		m.rows = append(m.rows, c)
 	}
 	if m.redraw != nil {
 		m.redraw(top)
@@ -257,14 +333,17 @@ func relTime(ts int64, now time.Time) string {
 // the search box enters the list and Enter there opens the first visible row. UI-thread only.
 type Sidebar struct {
 	*walk.Composite
-	model     *SidebarModel
-	pal       theme.Palette
-	stories   *storyStrip
-	header    *walk.CustomWidget
-	search    *searchBox
-	list      *chatList
-	onNewChat func()
-	onChat    func(jid string)
+	model       *SidebarModel
+	pal         theme.Palette
+	stories     *storyStrip
+	header      *walk.CustomWidget
+	search      *searchBox
+	chips       *walk.CustomWidget
+	archivedRow *walk.CustomWidget
+	list        *chatList
+	onNewChat   func()
+	onChat      func(jid string)
+	onArchive   func(c store.Chat, archive bool)
 }
 
 // NewSidebar creates the sidebar in parent.
@@ -296,13 +375,20 @@ func (s *Sidebar) build() error {
 	if s.search, err = newSearchBox(s.Composite, &s.pal, "Search or start new chat"); err != nil {
 		return err
 	}
+	if s.chips, err = s.newChips(); err != nil {
+		return err
+	}
+	if s.archivedRow, err = s.newArchivedRow(); err != nil {
+		return err
+	}
 	if s.list, err = newChatList(s.Composite, &s.pal, "Chats"); err != nil {
 		return err
 	}
-	if err := fillRest(s.Composite, s.list); err != nil {
+	if err := errors.Join(fillRest(s.Composite, s.list), s.archiveMenu()); err != nil {
 		return err
 	}
-	s.stories.SetVisible(false) // until SetStories has some
+	s.archivedRow.SetVisible(false) // until there are archived chats
+	s.stories.SetVisible(false)     // until SetStories has some
 	s.search.edit.TextChanged().Attach(func() { s.model.SetFilter(s.search.edit.Text()) })
 	searchKeys(s.search.edit, s.list)
 	s.list.onClick = func(jid string) {
@@ -315,6 +401,7 @@ func (s *Sidebar) build() error {
 		s.list.dir = s.model.dir
 		s.list.model = s.model
 		s.list.setRows(s.model.Rows(), s.model.Selected(), top)
+		s.showFilters()
 	}
 	return s.SetPalette(s.pal)
 }
@@ -369,14 +456,20 @@ func (s *Sidebar) OnNewChat(fn func()) { s.onNewChat = fn }
 // SetPalette recolours the sidebar.
 func (s *Sidebar) SetPalette(p theme.Palette) error {
 	s.pal = p
-	return errors.Join(setBg(s.Composite, p.Sidebar), s.search.applyPalette(), s.stories.Invalidate(), s.header.Invalidate(), s.list.Invalidate())
+	return errors.Join(setBg(s.Composite, p.Sidebar), s.search.applyPalette(), s.stories.Invalidate(), s.header.Invalidate(),
+		s.chips.Invalidate(), s.archivedRow.Invalidate(), s.list.Invalidate())
 }
 
-// newHeader is the "Chats" title with the New Chat button, which is a tab stop (Enter or Space).
+// newHeader is the "Chats" title with the New Chat button, which is a tab stop (Enter or Space). In
+// the archived chats it is a back arrow with "Archived" instead, back to the chats.
 func (s *Sidebar) newHeader() (*walk.CustomWidget, error) {
 	var h *walk.CustomWidget
 	onButton := func(x int) bool { return x >= h.ClientBoundsPixels().Width-h.IntFrom96DPI(52) }
 	newChat := func() {
+		if s.model.Archived() {
+			s.model.ShowArchived(false)
+			return
+		}
 		if s.onNewChat != nil {
 			s.onNewChat()
 		}
@@ -391,6 +484,16 @@ func (s *Sidebar) newHeader() (*walk.CustomWidget, error) {
 		cx, cy := b.Width-sc(30), b.Height/2
 		if err := c.FillRectanglePixels(bg, b); err != nil {
 			return err
+		}
+		if s.model.Archived() {
+			bx := sc(30)
+			if focusCues(h) {
+				if err := focusRing(c, bx, cy, sc(40), sc(2), theme.Color(p.Text), theme.Color(p.Sidebar)); err != nil {
+					return err
+				}
+			}
+			return errors.Join(icons.Draw(c, icons.IconBack, square(bx, cy, sc(24)), theme.Color(p.TextSecondary)),
+				drawText(c, dpi, "Archived", 15, walk.FontBold, theme.Color(p.Text), walk.Rectangle{X: sc(60), Width: b.Width - sc(70), Height: b.Height}, leftText))
 		}
 		if focusCues(h) {
 			if err := focusRing(c, cx, cy, sc(40), sc(2), theme.Color(p.Text), theme.Color(p.Sidebar)); err != nil {
@@ -419,12 +522,15 @@ func (s *Sidebar) newHeader() (*walk.CustomWidget, error) {
 			return
 		}
 		focusOn(h)
-		if onButton(x) {
+		if onButton(x) != s.model.Archived() { // archived: the back arrow is on the left
 			newChat()
 		}
 	})
 	tipOnHover(h, func(x, _ int) string {
-		if onButton(x) {
+		switch {
+		case s.model.Archived() && !onButton(x):
+			return "Back to chats"
+		case !s.model.Archived() && onButton(x):
 			return "New chat"
 		}
 		return ""

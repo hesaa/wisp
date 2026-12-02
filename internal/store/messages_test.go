@@ -679,7 +679,6 @@ func TestMessageLinkFieldsRoundTrip(t *testing.T) {
 	}
 }
 
-
 func TestReviseMessageReplacesLinkPreview(t *testing.T) {
 	db := openTest(t)
 	m := Message{ID: "m1", ChatJID: "c1", AccountID: acct, SenderJID: "s@s.whatsapp.net", Timestamp: 1000,
@@ -721,5 +720,26 @@ func TestReviseMessageReplacesLinkPreview(t *testing.T) {
 	}
 	if g, _, _ := db.GetMessage(acct, "c1", "m2"); g.LinkURL != "" || g.LinkTitle != "" || len(g.LinkThumb) != 0 {
 		t.Fatalf("revoke kept the preview: %+v", g)
+	}
+}
+
+func TestSetArchivedSurvivesNewMessages(t *testing.T) {
+	db := openTest(t)
+	const acct = "6281234567890"
+	if err := db.SetArchived(acct, "c1", true); err != nil { // before any message: creates the chat
+		t.Fatal(err)
+	}
+	if _, err := db.InsertMessage(Message{ID: "m1", ChatJID: "c1", AccountID: acct, Timestamp: 100, Type: "text", Body: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	chats, err := db.ListChats(acct)
+	if err != nil || len(chats) != 1 || !chats[0].Archived || chats[0].LastMessageTS != 100 {
+		t.Fatalf("chats = %+v (%v), want c1 archived at 100", chats, err)
+	}
+	if err := db.SetArchived(acct, "c1", false); err != nil {
+		t.Fatal(err)
+	}
+	if chats, _ = db.ListChats(acct); chats[0].Archived {
+		t.Fatal("c1 still archived after unarchiving")
 	}
 }

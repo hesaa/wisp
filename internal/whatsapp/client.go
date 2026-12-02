@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -72,6 +73,8 @@ type waClient interface {
 	GetProfilePictureInfo(ctx context.Context, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
 	GetUserInfo(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error)
 	IsOnWhatsApp(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error)
+	SendAppState(ctx context.Context, patch appstate.PatchInfo) error
+	FetchAppState(ctx context.Context, name appstate.WAPatchName, fullSync, onlyIfNotSynced bool) error
 }
 
 // liveClient adds the device-store lookups to a real client.
@@ -215,6 +218,13 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 	case *events.MarkChatAsRead:
 		log.Printf("whatsapp [%s]: mark_chat_read recv chat=%s read=%t ts=%d", id, e.JID, e.Action.GetRead(), e.Timestamp.Unix())
 		return m.chatReadElsewhere(ctx, id, cli, e)
+	case *events.Archive:
+		log.Printf("whatsapp [%s]: archive recv chat=%s archived=%t", id, e.JID, e.Action.GetArchived())
+		chat, err := toPN(ctx, cli, e.JID, types.EmptyJID)
+		if err != nil {
+			return err
+		}
+		return m.setArchived(id, chat.String(), e.Action.GetArchived())
 	case *events.JoinedGroup:
 		log.Printf("whatsapp [%s]: joined_group recv jid=%s name=%q", id, e.JID, e.Name)
 		return m.nameChat(id, e.JID, e.Name)
@@ -296,6 +306,7 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 		m.syncContacts(ctx, id, cli)
 		m.emit(ConnectionEvent{AccountID: id, State: StateConnected})
 		go m.refetchUnsupported(context.Background(), id, cli, time.Second)
+		go m.syncArchivedOnce(context.Background(), id, cli)
 	case *events.Disconnected:
 		log.Printf("whatsapp [%s]: disconnected", id)
 		m.emit(ConnectionEvent{AccountID: id, State: StateDisconnected})
@@ -353,6 +364,32 @@ func (m *Manager) chatReadElsewhere(ctx context.Context, id string, cli waClient
 	}
 	m.emit(ChatReadEvent{AccountID: id, ChatJID: chat.String()})
 	return nil
+}
+
+// setArchived stores a chat's archive state and tells listeners.
+func (m *Manager) setArchived(id, chat string, archived bool) error {
+	if err := m.store.SetArchived(id, chat, archived); err != nil {
+		return err
+	}
+	m.emit(ChatArchivedEvent{AccountID: id, ChatJID: chat, Archived: archived})
+	return nil
+}
+
+// archiveSyncedKey marks an account whose archived chats were fetched once: app state synced before
+// archiving was handled never sends those Archive events again, so a full resync replays them.
+const archiveSyncedKey = "whatsapp.archive_synced"
+
+func (m *Manager) syncArchivedOnce(ctx context.Context, id string, cli waClient) {
+	if _, done, err := m.store.GetSetting(id, archiveSyncedKey); err != nil || done {
+		return
+	}
+	if err := cli.FetchAppState(ctx, appstate.WAPatchRegularLow, true, false); err != nil {
+		log.Printf("whatsapp [%s]: archive resync: %v", id, err)
+		return
+	}
+	if err := m.store.SetSetting(id, archiveSyncedKey, "1"); err != nil {
+		log.Printf("whatsapp [%s]: archive resync mark: %v", id, err)
+	}
 }
 
 // nameChat records a group's name (joined, or renamed) and tells listeners.

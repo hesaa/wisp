@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	waStore "go.mau.fi/whatsmeow/store"
@@ -63,6 +64,11 @@ type (
 	}
 	// ChatReadEvent: ChatJID was marked read on another of the user's devices; its unread count dropped.
 	ChatReadEvent struct{ AccountID, ChatJID string }
+	// ChatArchivedEvent: ChatJID was archived or unarchived, here or on another device.
+	ChatArchivedEvent struct {
+		AccountID, ChatJID string
+		Archived           bool
+	}
 	// ChatNamedEvent: ChatJID (a group) got or changed its name.
 	ChatNamedEvent struct{ AccountID, ChatJID, Name string }
 	// PushNameEvent: the account's own name is known now, which presence updates need (a fresh pairing
@@ -129,6 +135,7 @@ type msgStore interface {
 	InsertMessage(store.Message) (bool, error)
 	UpsertChat(accountID, jid, name string, lastMessageTS int64) error
 	NameChatIfUnnamed(accountID, jid, name string) error
+	SetArchived(accountID, jid string, archived bool) error
 	ChatName(accountID, jid string) (string, error)
 	ChatExpiration(accountID, chatJID string) (int64, error)
 	UpdateMessageStatus(accountID, chatJID string, ids []string, status string) error
@@ -376,6 +383,27 @@ func (m *Manager) React(ctx context.Context, msg store.Message, emoji string) er
 	}
 	return m.setReactions(msg.AccountID, store.Reaction{ChatJID: msg.ChatJID, MessageID: msg.ID,
 		SenderJID: ownJID(msg.AccountID), Emoji: emoji, TS: ts})
+}
+
+// Archive archives (or unarchives) chatJID on all of the account's devices and stores it. lastTS
+// is the chat's newest message time, unix seconds.
+func (m *Manager) Archive(ctx context.Context, accountID, chatJID string, archive bool, lastTS int64) error {
+	cli, err := m.client(accountID)
+	if err != nil {
+		return err
+	}
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return err
+	}
+	var last time.Time
+	if lastTS > 0 {
+		last = time.Unix(lastTS, 0)
+	}
+	if err := cli.SendAppState(ctx, appstate.BuildArchive(chat, archive, last, nil)); err != nil {
+		return err
+	}
+	return m.setArchived(accountID, chatJID, archive)
 }
 
 // CheckPhones checks whether each phone number (in international format with leading "+") is
