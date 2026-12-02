@@ -21,6 +21,8 @@ const (
 	popupIconGap = 10
 	popupMinW    = 210
 	popupMaxW    = 340
+	popupBarCell = 40 // an emoji of the message popup's reaction bar
+	popupBarH    = 48 // the bar, its divider included
 )
 
 type popupAction int
@@ -31,6 +33,13 @@ const (
 	popupChecking
 	popupChatWith
 	popupCopyPhone
+	popupPhoneActions // the phone popup for raw
+	popupReply        // the message popup's own actions, on its message
+	popupCopy
+	popupSelect
+	popupReact     // the emoji picker
+	popupReactWith // react with the emoji in raw
+	popupInfo      // a plain line (who reacted); always disabled
 )
 
 type popupItem struct {
@@ -48,6 +57,8 @@ type popupItem struct {
 // Pure Go so it is tested without a Win32 dialog.
 type linkPopupModel struct {
 	raw    string
+	bar    []string // the message popup's quick reactions, its "+" after them; none for others
+	own    string   // the user's reaction, marked in the bar
 	items  []popupItem
 	cur    int
 	moved  bool
@@ -105,6 +116,17 @@ func (m *linkPopupModel) applyPhoneCheck(registered bool, display, jid string) b
 	m.items = slices.DeleteFunc(m.items, func(it popupItem) bool { return it.action == popupChecking })
 	m.cur = m.firstEnabled()
 	return true
+}
+
+// barItem is what the bar's cell i picks: an emoji, or the picker for the "+" after them.
+func (m *linkPopupModel) barItem(i int) (popupItem, bool) {
+	switch {
+	case i >= 0 && i < len(m.bar):
+		return popupItem{action: popupReactWith, raw: m.bar[i]}, true
+	case i == len(m.bar) && len(m.bar) > 0:
+		return popupItem{action: popupReact}, true
+	}
+	return popupItem{}, false
 }
 
 func (m *linkPopupModel) firstEnabled() int {
@@ -170,8 +192,29 @@ type linkPopup struct {
 	list   *walk.CustomWidget
 	model  *linkPopupModel
 	hover  int
+	hoverB int // hovered cell of the reaction bar, -1 for none
 	esc    bool
 	picked *popupItem
+}
+
+// barH is the height of the reaction bar in 1/96 inch, 0 without one.
+func (lp *linkPopup) barH() int {
+	if len(lp.model.bar) == 0 {
+		return 0
+	}
+	return popupBarH
+}
+
+// barAt is the bar cell at (x, y), -1 for none.
+func (lp *linkPopup) barAt(x, y int) int {
+	s := scaler(lp.list.DPI())
+	if y < 0 || y >= s(lp.barH()) || x < s(popupPadX) {
+		return -1
+	}
+	if i := (x - s(popupPadX)) / s(popupBarCell); i <= len(lp.model.bar) {
+		return i
+	}
+	return -1
 }
 
 func newLinkPopup(owner walk.Form, p theme.Palette, anchor walk.Point, m *linkPopupModel) (*linkPopup, error) {
@@ -190,8 +233,9 @@ func newLinkPopup(owner walk.Form, p theme.Palette, anchor walk.Point, m *linkPo
 	lp := &linkPopup{
 		dlg:   dlg,
 		k:     &kit{pal: p},
-		model: m,
-		hover: -1,
+		model:  m,
+		hover:  -1,
+		hoverB: -1,
 	}
 
 	cancel, err := walk.NewPushButton(dlg)
@@ -230,12 +274,12 @@ func newLinkPopup(owner walk.Form, p theme.Palette, anchor walk.Point, m *linkPo
 		return nil, err
 	}
 	cw.MouseMove().Attach(func(x, y int, _ walk.MouseButton) {
-		h := lp.rowAt(y)
+		h, hb := lp.rowAt(y), lp.barAt(x, y)
 		if h >= 0 && lp.model.items[h].disabled {
 			h = -1
 		}
-		if h != lp.hover {
-			lp.hover = h
+		if h != lp.hover || hb != lp.hoverB {
+			lp.hover, lp.hoverB = h, hb
 			logErr("link popup repaint", cw.Invalidate())
 		}
 	})
@@ -269,7 +313,10 @@ func (lp *linkPopup) logicalSize() (int, int) {
 	}
 	_ = ms.close()
 	w := max(popupMinW, min(popupMaxW, 2*popupPadX+popupIconSz+popupIconGap+maxText+8))
-	h := max(1, len(lp.model.items))*popupRowH + 2*popupPadY + 2
+	if len(lp.model.bar) > 0 {
+		w = max(w, (len(lp.model.bar)+1)*popupBarCell+2*popupPadX+2)
+	}
+	h := max(1, len(lp.model.items))*popupRowH + 2*popupPadY + 2 + lp.barH()
 	return w, h
 }
 
@@ -328,8 +375,12 @@ func (lp *linkPopup) updatePhoneCheck(registered bool, display, jid string) {
 
 func (lp *linkPopup) rowAt(y int) int {
 	s := scaler(lp.list.DPI())
-	i := (y - s(popupPadY)) / s(popupRowH)
-	if i < 0 || i >= len(lp.model.items) {
+	y -= s(lp.barH() + popupPadY)
+	if y < 0 {
+		return -1
+	}
+	i := y / s(popupRowH)
+	if i >= len(lp.model.items) {
 		return -1
 	}
 	return i
@@ -366,7 +417,14 @@ func (lp *linkPopup) key(k walk.Key) bool {
 	return true
 }
 
-func (lp *linkPopup) hit(_, y int) func() {
+func (lp *linkPopup) hit(x, y int) func() {
+	if it, ok := lp.model.barItem(lp.barAt(x, y)); ok {
+		return func() {
+			lp.picked = &it
+			lp.model.close()
+			lp.dlg.Accept()
+		}
+	}
 	i := lp.rowAt(y)
 	if i < 0 || lp.model.items[i].disabled {
 		return nil
@@ -404,8 +462,29 @@ func (lp *linkPopup) paint(c *walk.Canvas, _ walk.Rectangle) error {
 		return err
 	}
 	var errs []error
+	for i := range len(lp.model.bar) + 1 {
+		if len(lp.model.bar) == 0 {
+			break
+		}
+		cell := walk.Rectangle{X: s(popupPadX) + i*s(popupBarCell), Y: s(4), Width: s(popupBarCell), Height: s(popupBarCell)}
+		if i == lp.hoverB || i < len(lp.model.bar) && lp.model.bar[i] == lp.model.own {
+			errs = append(errs, icons.Fill(c, square(cell.X+cell.Width/2, cell.Y+cell.Height/2, s(popupBarCell-4)), theme.Color(p.Header)))
+		}
+		if i < len(lp.model.bar) {
+			errs = append(errs, drawText(c, dpi, lp.model.bar[i], 16, 0, theme.Color(p.Text), cell, centerText))
+		} else {
+			errs = append(errs, icons.Draw(c, icons.IconAdd, square(cell.X+cell.Width/2, cell.Y+cell.Height/2, s(20)), theme.Color(p.TextSecondary)))
+		}
+	}
+	if lp.barH() > 0 {
+		div, err := brushFor(p.Header)
+		if err == nil {
+			err = c.FillRectanglePixels(div, walk.Rectangle{X: 0, Y: s(popupBarH) - 1, Width: b.Width, Height: max(1, s(1))})
+		}
+		errs = append(errs, err)
+	}
 	for i, it := range lp.model.items {
-		row := walk.Rectangle{X: s(4), Y: s(popupPadY) + i*s(popupRowH), Width: b.Width - s(8), Height: s(popupRowH)}
+		row := walk.Rectangle{X: s(4), Y: s(lp.barH()+popupPadY) + i*s(popupRowH), Width: b.Width - s(8), Height: s(popupRowH)}
 		if rowHighlighted(i, it, lp.hover, lp.model.cur) {
 			errs = append(errs, icons.FillRounded(c, row, s(6), theme.Color(p.Header)))
 		}
@@ -416,10 +495,10 @@ func (lp *linkPopup) paint(c *walk.Canvas, _ walk.Rectangle) error {
 		ic := walk.Rectangle{X: row.X + s(popupPadX-4), Y: row.Y + (row.Height-s(popupIconSz))/2, Width: s(popupIconSz), Height: s(popupIconSz)}
 		tx := ic.X + ic.Width + s(popupIconGap)
 		tr := walk.Rectangle{X: tx, Y: row.Y, Width: max(1, row.X+row.Width-s(popupPadX-4)-tx), Height: row.Height}
-		errs = append(errs,
-			icons.Draw(c, it.icon, ic, fg),
-			drawText(c, dpi, it.label, bodyPt, 0, fg, tr, leftText),
-		)
+		if it.icon != 0 {
+			errs = append(errs, icons.Draw(c, it.icon, ic, fg))
+		}
+		errs = append(errs, drawText(c, dpi, it.label, bodyPt, 0, fg, tr, leftText))
 	}
 	return errors.Join(errs...)
 }

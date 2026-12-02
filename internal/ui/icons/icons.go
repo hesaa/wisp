@@ -44,6 +44,8 @@ const (
 	IconMute   // speaker with a cross: sound off
 	IconCopy
 	IconExternal
+	IconChevronDown
+	IconReply // curved arrow back: reply to a message
 )
 
 const (
@@ -157,6 +159,8 @@ var definitions = map[Icon][]op{
 		poly(11, 13, 19, 5),
 		poly(14, 5, 19, 5, 19, 10),
 	},
+	IconChevronDown: {poly(5, 9, 12, 16, 19, 9)},
+	IconReply:       {poly(9, 5, 4, 10, 9, 15), poly(4, 10, 13, 10, 17, 11, 19.5, 13.5, 20.5, 17, 20.5, 19)},
 }
 
 func speaker() op { return poly(3, 9.5, 7, 9.5, 12, 5, 12, 19, 7, 14.5, 3, 14.5, 3, 9.5) }

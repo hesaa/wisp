@@ -162,6 +162,9 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 		if pm := e.Message.GetProtocolMessage(); pm != nil {
 			return m.revise(ctx, id, cli, info, pm)
 		}
+		if r := unwrap(e.Message).GetReactionMessage(); r != nil {
+			return m.setReactions(id, liveReaction(id, info, r))
+		}
 		msg, ok, err := toStoreMessage(id, info, e.Message)
 		if err != nil || !ok {
 			return err
@@ -555,6 +558,50 @@ func (m *Manager) revise(ctx context.Context, id string, cli waClient, info type
 	return err
 }
 
+// setReactions stores reaction updates of account id and tells the UI which messages changed.
+func (m *Manager) setReactions(id string, rs ...store.Reaction) error {
+	n, err := m.store.SetReactions(id, rs)
+	if err == nil && n > 0 {
+		for _, r := range rs {
+			m.emit(ReactionEvent{AccountID: id, ChatJID: r.ChatJID, ID: r.MessageID})
+		}
+	}
+	return err
+}
+
+// ownJID is the JID the account's own messages and reactions are stored under.
+func ownJID(id string) string { return types.NewJID(id, types.DefaultUserServer).String() }
+
+// liveReaction is the reaction update r, received in info (chat and sender already phone-number JIDs).
+func liveReaction(id string, info types.MessageInfo, r *waE2E.ReactionMessage) store.Reaction {
+	sender := info.Sender.ToNonAD().String()
+	if info.IsFromMe {
+		sender = ownJID(id)
+	}
+	return store.Reaction{ChatJID: info.Chat.String(), MessageID: r.GetKey().GetID(), SenderJID: sender,
+		Emoji: r.GetText(), TS: cmp.Or(r.GetSenderTimestampMS(), info.Timestamp.UnixMilli())}
+}
+
+// historyReaction is the reaction r kept on the archived message target of chat; its sender is
+// mapped to a phone-number JID like message senders.
+func historyReaction(ctx context.Context, cli waClient, id string, chat types.JID, target string, r *waWeb.Reaction) (store.Reaction, error) {
+	sender := ownJID(id)
+	if !r.GetKey().GetFromMe() {
+		jid := chat // a DM: the partner
+		if p := r.GetKey().GetParticipant(); p != "" {
+			var err error
+			if jid, err = types.ParseJID(p); err == nil {
+				jid, err = toPN(ctx, cli, jid, types.EmptyJID)
+			}
+			if err != nil {
+				return store.Reaction{}, err
+			}
+		}
+		sender = jid.ToNonAD().String()
+	}
+	return store.Reaction{ChatJID: chat.String(), MessageID: target, SenderJID: sender, Emoji: r.GetText(), TS: r.GetSenderTimestampMS()}, nil
+}
+
 // isAuthor reports whether info's sender wrote the stored message target. Both sides are compared
 // as phone-number JIDs (a stored LID is resolved now, its mapping may be newer than the message);
 // the user's own messages, from any device, are the account's own number.
@@ -612,14 +659,29 @@ func toPN(ctx context.Context, cli waClient, jid, alt types.JID) (types.JID, err
 // the archive is never copied into one big slice. Unparseable messages are skipped and reported.
 func (m *Manager) ingestHistory(ctx context.Context, id string, cli waClient, h *events.HistorySync) error {
 	batch := make([]store.Message, 0, store.BatchSize)
+	var reactions []store.Reaction
 	var skipped int
 	var firstErr error
 	// add queues one archived message, flushing the batch when full. It returns the parsed info
 	// (nil when the message was skipped) and only store errors, which abort the sync.
 	add := func(chat types.JID, wm *waWeb.WebMessageInfo, unreadFrom int64) (*types.MessageInfo, error) {
+		for _, r := range wm.GetReactions() {
+			hr, err := historyReaction(ctx, cli, id, chat, wm.GetKey().GetID(), r)
+			if err != nil {
+				skipped++
+				firstErr = cmp.Or(firstErr, err)
+				continue
+			}
+			reactions = append(reactions, hr)
+		}
 		evt, err := cli.ParseWebMessage(chat, wm)
 		if err == nil {
 			evt.Info.MessageSource, err = pnSource(ctx, cli, evt.Info.MessageSource)
+		}
+		if err == nil {
+			if r := unwrap(evt.Message).GetReactionMessage(); r != nil { // a reaction archived as a message
+				reactions = append(reactions, liveReaction(id, evt.Info, r))
+			}
 		}
 		var msg store.Message
 		ok := false
@@ -702,6 +764,9 @@ func (m *Manager) ingestHistory(ctx context.Context, id string, cli waClient, h 
 		}
 	}
 	if err := m.store.InsertMessagesBatch(batch); err != nil {
+		return err
+	}
+	if _, err := m.store.SetReactions(id, reactions); err != nil {
 		return err
 	}
 	if len(people) > 0 {
@@ -860,9 +925,11 @@ func content(m *waE2E.Message) (typ, body string, media proto.Message, skip bool
 	case m.GetExtendedTextMessage() != nil:
 		return TypeText, m.GetExtendedTextMessage().GetText(), nil, false
 	case m.GetImageMessage() != nil:
-		return TypeImage, m.GetImageMessage().GetCaption(), m.GetImageMessage(), false
+		im := m.GetImageMessage()
+		return TypeImage, im.GetCaption(), im, pairedChild(im.GetContextInfo())
 	case m.GetVideoMessage() != nil:
-		return TypeVideo, m.GetVideoMessage().GetCaption(), m.GetVideoMessage(), false
+		v := m.GetVideoMessage()
+		return TypeVideo, v.GetCaption(), v, pairedChild(v.GetContextInfo())
 	case m.GetAudioMessage() != nil:
 		return TypeAudio, "", m.GetAudioMessage(), false
 	case m.GetDocumentMessage() != nil:
@@ -884,6 +951,19 @@ func content(m *waE2E.Message) (typ, body string, media proto.Message, skip bool
 		return "keep_in_chat", "", nil, true
 	}
 	return TypeUnsupported, "", nil, false
+}
+
+// pairedChild reports whether media is the second copy of a paired upload (an HD photo or video, a
+// motion photo's clip): WhatsApp sends it as its own message after the parent, which already shows it.
+// shortcut: the HD copy is dropped, not shown in place of the SD parent; swap the parent's media
+// for it if full-resolution downloads are wanted.
+func pairedChild(ci *waE2E.ContextInfo) bool {
+	switch ci.GetPairedMediaType() {
+	case waE2E.ContextInfo_HD_IMAGE_CHILD, waE2E.ContextInfo_HD_VIDEO_CHILD, waE2E.ContextInfo_MOTION_PHOTO_CHILD,
+		waE2E.ContextInfo_HEVC_VIDEO_CHILD, waE2E.ContextInfo_STREAMED_VIDEO_CHILD:
+		return true
+	}
+	return false
 }
 
 // videoNoteField marks a stored VideoMessage as a round video note. VideoMessage has no field

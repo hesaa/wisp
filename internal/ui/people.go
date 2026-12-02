@@ -235,9 +235,10 @@ func (d *Directory) Name(jid, stored string) string {
 	return "Unknown"
 }
 
-// Mention returns Name(jid, "") without the leading ~.
+// Mention returns Name(jid, "") without the leading ~, nor an @ of its own (a name like "@hesaa"):
+// callers put the @ in front.
 func (d *Directory) Mention(jid string) string {
-	return strings.TrimPrefix(d.Name(jid, ""), "~")
+	return strings.TrimPrefix(strings.TrimPrefix(d.Name(jid, ""), "~"), "@")
 }
 
 func utf16RuneLen(r rune) int {
@@ -440,10 +441,38 @@ func matchRunes(a, b []rune) bool {
 // prefix You: when LastFromMe; in a group, <Name(LastSender, "")>: otherwise;
 // a chat with no message gives "".
 func snippetLine(c store.Chat, d *Directory) string {
+	if c.ReactEmoji != "" { // a reaction newer than the last message
+		who := "Reacted "
+		if c.ReactFromMe {
+			who = "You reacted "
+		} else if strings.HasSuffix(c.JID, "@g.us") {
+			who = d.Name(c.ReactSender, "") + " reacted "
+		}
+		target := "a message"
+		if c.ReactType != "" {
+			target = `"` + snippetContent(store.Chat{LastType: c.ReactType, Snippet: c.ReactBody}, d) + `"`
+		}
+		return who + c.ReactEmoji + " to: " + target
+	}
 	if c.LastType == "" && c.Snippet == "" {
 		return ""
 	}
+	content := snippetContent(c, d)
 
+	var prefix string
+	if c.LastType == "system" {
+		prefix = ""
+	} else if c.LastFromMe {
+		prefix = "You: "
+	} else if strings.HasSuffix(c.JID, "@g.us") {
+		prefix = d.Name(c.LastSender, "") + ": "
+	}
+
+	return prefix + content
+}
+
+// snippetContent is the last message of c as the list shows it, without the sender.
+func snippetContent(c store.Chat, d *Directory) string {
 	var content string
 	switch c.LastType {
 	case "revoked":
@@ -473,17 +502,7 @@ func snippetLine(c store.Chat, d *Directory) string {
 			}
 		}
 	}
-
-	var prefix string
-	if c.LastType == "system" {
-		prefix = ""
-	} else if c.LastFromMe {
-		prefix = "You: "
-	} else if strings.HasSuffix(c.JID, "@g.us") {
-		prefix = d.Name(c.LastSender, "") + ": "
-	}
-
-	return prefix + content
+	return content
 }
 
 // AvatarDue reports whether person p's profile picture is due to be checked.

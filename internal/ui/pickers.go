@@ -51,18 +51,27 @@ func (b *InputBar) pickEmoji() {
 	if b.closePopup() {
 		return
 	}
+	if e, ok := b.ChooseEmoji(); ok {
+		b.edit.ReplaceSelectedText(e, true)
+		focusOn(b.edit)
+	}
+}
+
+// ChooseEmoji runs the emoji popup over the Emoji button and returns the emoji picked; ok is false
+// when it was closed without one.
+func (b *InputBar) ChooseEmoji() (emoji string, ok bool) {
 	pal := b.pal
 	side := 10*emojiCell + 2*gridPad + 2
 	p, err := b.newPopup(b.emoji, "Emoji", side, side)
 	if err != nil {
 		logErr("emoji popup", err)
-		return
+		return "", false
 	}
 	defer p.Dispose()
 	grid, err := newCellGrid(p.Dialog, &pal, "Emoji", 10, emojiCell, emojiCell)
 	if err != nil {
 		logErr("emoji popup", err)
-		return
+		return "", false
 	}
 	grid.n = len(emojis)
 	grid.paintCell = func(c *walk.Canvas, i int, r walk.Rectangle) error {
@@ -76,10 +85,10 @@ func (b *InputBar) pickEmoji() {
 	}
 	p.Starting().Attach(func() { focusOn(grid) })
 	b.runPopup(p)
-	if picked >= 0 {
-		b.edit.ReplaceSelectedText(emojis[picked], true)
-		focusOn(b.edit)
+	if picked < 0 {
+		return "", false
 	}
+	return emojis[picked], true
 }
 
 // gifPicker is the open GIF popup. UI-thread only.

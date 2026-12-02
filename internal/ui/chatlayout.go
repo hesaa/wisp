@@ -45,6 +45,10 @@ const (
 	quotePadL    = 10 // card text from the card's left edge, past the 3 px accent bar
 	quotePadR    = 8
 	quoteMaxLen  = 120 // runes of the original kept for the card's line
+	reactH       = 22  // reaction chip under a bubble, overlapping its bottom edge by reactLap
+	reactLap     = 4
+	reactPadX    = 7
+	reactMax     = 3 // different emoji shown on a chip; the count covers the rest
 
 	linkCardMinW  = 280
 	linkCardPadX  = 10
@@ -280,6 +284,49 @@ type bubble struct {
 	linkCard, linkThumb, linkTitle, linkDesc, linkDomain walk.Rectangle
 	linkTitleText, linkDescText, linkDomainText          string
 	linkTargetURL                                        string
+	// reactions chip, hanging below the box; zero when nobody reacted
+	reacts    walk.Rectangle
+	reactText string
+}
+
+// chevron is the bubble's popup button, shown on hover in its top right corner; zero for none.
+func (b bubble) chevron(s func(int) int) walk.Rectangle {
+	if b.kind == kindSystem || b.hidden {
+		return walk.Rectangle{}
+	}
+	return walk.Rectangle{X: b.box.X + b.box.Width - s(24), Y: s(3), Width: s(20), Height: s(20)}
+}
+
+// height is how far the bubble reaches below its top, reaction chip included.
+func (b bubble) height() int { return max(b.box.Height, b.reacts.Y+b.reacts.Height) }
+
+// reactionLabel is the chip text of rs: the most used emoji first (first come on a tie), at most
+// reactMax of them, then the count when more than one person reacted.
+func reactionLabel(rs []store.Reaction) string {
+	var order []string
+	count := map[string]int{}
+	for _, r := range rs {
+		if count[r.Emoji] == 0 {
+			order = append(order, r.Emoji)
+		}
+		count[r.Emoji]++
+	}
+	slices.SortStableFunc(order, func(a, b string) int { return count[b] - count[a] })
+	label := strings.Join(order[:min(len(order), reactMax)], "")
+	if len(rs) > 1 {
+		label += fmt.Sprintf(" %d", len(rs))
+	}
+	return label
+}
+
+// ownReaction is the emoji the account reacted to m with, "" for none.
+func ownReaction(m *store.Message) string {
+	for _, r := range m.Reactions {
+		if user, _, _ := strings.Cut(r.SenderJID, "@"); user == m.AccountID {
+			return r.Emoji
+		}
+	}
+	return ""
 }
 
 // cardParts splits a media card into its type icon, title, size line and download button.
@@ -331,7 +378,9 @@ func (l *chatLayout) quoteLabels(m *store.Message) (sender, snippet string) {
 	if user, _, _ := strings.Cut(m.QuotedSender, "@"); m.AccountID == "" || user != m.AccountID {
 		sender = l.sender(m.QuotedSender)
 	}
-	snippet, _, _ = formatText(m.QuotedBody, nil) // *bold* and the like show without their markers
+	// the quote keeps no mention list: @<number> becomes a name when the directory knows the number
+	body, _ := rewriteMentions(m.QuotedBody, "", l.dir)
+	snippet, _, _ = formatText(body, nil) // *bold* and the like show without their markers
 	snippet = strings.Join(strings.Fields(snippet), " ")
 	if r := []rune(snippet); len(r) > quoteMaxLen {
 		snippet = string(r[:quoteMaxLen]) + "…"
@@ -378,7 +427,7 @@ func (l *chatLayout) update(msgs []store.Message, width, dpi int, ms measurer) {
 			y += s(newRunGap)
 		}
 		l.tops = append(l.tops, y)
-		y += b.box.Height
+		y += b.height()
 	}
 	l.total = y + s(listPad)
 }
@@ -590,6 +639,16 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 	}
 	b.time = walk.Rectangle{X: right - timeW, Y: metaY, Width: timeW, Height: s(metaH)}
 
+	if len(m.Reactions) > 0 {
+		b.reactText = reactionLabel(m.Reactions)
+		tw, _ := ms.measure(b.reactText, namePt, 0, 1<<20)
+		w := tw + 2*s(reactPadX)
+		b.reacts = walk.Rectangle{X: padX, Y: y - s(reactLap), Width: w, Height: s(reactH)}
+		if m.FromMe {
+			b.reacts.X = boxW - padX - w
+		}
+	}
+
 	boxX := s(bubbleEdge)
 	if l.group && !m.FromMe {
 		boxX = s(bubbleEdge + 36)
@@ -599,7 +658,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		b.box.X = l.width - s(bubbleEdge) - boxW
 	}
 	for _, r := range []*walk.Rectangle{&b.name, &b.text, &b.thumb, &b.card, &b.time, &b.ticks, &b.quotedBox,
-		&b.linkCard, &b.linkThumb, &b.linkTitle, &b.linkDesc, &b.linkDomain} {
+		&b.linkCard, &b.linkThumb, &b.linkTitle, &b.linkDesc, &b.linkDomain, &b.reacts} {
 		if r.Width > 0 {
 			r.X += b.box.X
 		}

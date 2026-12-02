@@ -103,14 +103,17 @@ type ChatView struct {
 	linkBitmaps   *lru[thumbBitmap] // decoded link preview thumbnails
 	pressSpan     spanPress         // active press on an inline span or preview card
 	activePopup   *linkPopup        // open link/phone action popup, nil when closed
-	menu          *walk.Menu        // canvas context menu
-	dynActions    []*walk.Action    // dynamic link/phone items on the context menu
+	// message under the pointer: its bubble shows the chevron that opens its popup.
+	// shortcut: stays set when the pointer leaves the canvas; track WM_MOUSELEAVE if that bothers.
+	hover string
 
 	onLoadPrevious    func()
 	onNeedMedia       func(store.Message)
 	onOpenMedia       func(store.Message)
 	onOpenInfo        func()
 	onReply           func(store.Message)
+	onReact           func(m store.Message, emoji string)
+	pickEmoji         func() (string, bool)
 	hasMessage        func(id string) bool
 	onNeedLinkPreview func(store.Message)
 	onOpenLink        func(url string)
@@ -310,9 +313,6 @@ func (v *ChatView) build() error {
 	cw.Disposing().Attach(v.bitmaps.clear)
 	cw.Disposing().Attach(v.linkBitmaps.clear)
 	cw.Disposing().Attach(v.stopAnims)
-	if err := v.buildMenu(); err != nil {
-		return err
-	}
 	return v.SetPalette(v.pal)
 }
 
@@ -334,6 +334,12 @@ func (v *ChatView) OnOpenMedia(fn func(store.Message)) { v.onOpenMedia = fn }
 // OnReply sets the handler of a reply started on a message: Ctrl+R on the focused one, Reply in
 // the context menu, or a double-click on a text bubble beside its text.
 func (v *ChatView) OnReply(fn func(store.Message)) { v.onReply = fn }
+
+// OnReact sets what reacting to a message does; emoji "" takes the user's reaction back.
+func (v *ChatView) OnReact(fn func(m store.Message, emoji string)) { v.onReact = fn }
+
+// SetEmojiPicker sets the picker the React menu's "More…" opens; ok is false when nothing was picked.
+func (v *ChatView) SetEmojiPicker(fn func() (emoji string, ok bool)) { v.pickEmoji = fn }
 
 // OnHasMessage sets the lookup of whether the open chat has message id stored, loaded or not: a click
 // on a reply's quote pages back to an unloaded original only when it has.
@@ -723,8 +729,8 @@ func (v *ChatView) lastFull() int {
 func (v *ChatView) hit(x, y int) int {
 	first, last := v.visible()
 	for i := first; i < last; i++ {
-		b := v.lay.cache[v.msgs[i].ID].box
-		if top := v.screenY(i); y >= top && y < top+b.Height && x >= b.X && x < b.X+b.Width {
+		b := v.lay.cache[v.msgs[i].ID]
+		if top := v.screenY(i); y >= top && y < top+b.box.Height && x >= b.box.X && x < b.box.X+b.box.Width || in(b.reacts, x, y-top) {
 			return i
 		}
 	}
@@ -1029,6 +1035,9 @@ func (v *ChatView) describe(i int) string {
 	if m.FromMe && m.Status != "" {
 		item += ", " + m.Status
 	}
+	if b.reactText != "" {
+		item += ", reactions " + b.reactText
+	}
 	return item
 }
 
@@ -1103,6 +1112,19 @@ func (v *ChatView) mouseDown(x, y int, b walk.MouseButton) {
 	}
 	focusOn(v.canvas)
 	mods := walk.ModifiersDown()
+	if i >= 0 && mods == 0 {
+		b, top := v.lay.cache[v.msgs[i].ID], v.screenY(i)
+		r := b.chevron(scaler(v.canvas.DPI()))
+		if !in(r, x, y-top) {
+			r = b.reacts
+		}
+		if in(r, x, y-top) { // after this press: the popup runs its own loop
+			pt := win.POINT{X: int32(r.X), Y: int32(top + r.Y + r.Height)}
+			win.ClientToScreen(v.canvas.Handle(), &pt)
+			v.canvas.Synchronize(func() { v.openMessagePopup(i, walk.Point{X: int(pt.X), Y: int(pt.Y)}) })
+			return
+		}
+	}
 	switch {
 	case i >= 0 && mods == walk.ModControl:
 		v.setSel(textMark{}, textMark{})
@@ -1201,6 +1223,14 @@ func (v *ChatView) pressText(x, y, n int) {
 }
 
 func (v *ChatView) mouseMove(x, y int, b walk.MouseButton) {
+	hover := ""
+	if i := v.hit(x, y); i >= 0 {
+		hover = v.msgs[i].ID
+	}
+	if hover != v.hover {
+		v.hover = hover
+		logErr("chat repaint", v.canvas.Invalidate())
+	}
 	if b&walk.LeftButton == 0 { // released where the canvas didn't hear it
 		v.dragging = false
 		v.pressSpan = spanPress{}
@@ -1271,24 +1301,16 @@ func runOnUI(w *walk.CustomWidget, fn func()) {
 }
 
 func (v *ChatView) showSpanPopup(target spanTarget, screenPt walk.Point) {
-	v.DismissPopup()
-	owner := v.canvas.Form()
-	if owner == nil {
-		return
-	}
 	var model *linkPopupModel
 	if target.kind == linkify.SpanURL {
 		model = newLinkPopupModel(target.raw)
 	} else {
 		model = newPhonePopupModel(target.raw)
 	}
-	lp, err := newLinkPopup(owner, v.pal, screenPt, model)
-	if err != nil {
-		logErr("link popup", err)
-		return
-	}
-	v.activePopup = lp
-	if target.kind == linkify.SpanPhone {
+	it, ok := v.runPopup(model, screenPt, func(lp *linkPopup) {
+		if target.kind != linkify.SpanPhone {
+			return
+		}
 		if v.onCheckPhone != nil {
 			v.onCheckPhone(target.raw, func(registered bool, display, jid string) {
 				runOnUI(v.canvas, func() {
@@ -1298,6 +1320,28 @@ func (v *ChatView) showSpanPopup(target spanTarget, screenPt walk.Point) {
 		} else {
 			lp.updatePhoneCheck(false, "", "")
 		}
+	})
+	if ok {
+		v.spanAction(it)
+	}
+}
+
+// runPopup shows a popup of model at screen point pt until it closes and returns the item picked;
+// started, when not nil, gets the popup before it shows.
+func (v *ChatView) runPopup(model *linkPopupModel, pt walk.Point, started func(*linkPopup)) (popupItem, bool) {
+	v.DismissPopup()
+	owner := v.canvas.Form()
+	if owner == nil {
+		return popupItem{}, false
+	}
+	lp, err := newLinkPopup(owner, v.pal, pt, model)
+	if err != nil {
+		logErr("popup", err)
+		return popupItem{}, false
+	}
+	v.activePopup = lp
+	if started != nil {
+		started(lp)
 	}
 	opener := win.GetFocus()
 	res := lp.dlg.Run()
@@ -1311,21 +1355,26 @@ func (v *ChatView) showSpanPopup(target spanTarget, screenPt walk.Point) {
 		win.SetFocus(opener)
 	}
 	if res != walk.DlgCmdOK || picked == nil {
-		return
+		return popupItem{}, false
 	}
-	switch picked.action {
+	return *picked, true
+}
+
+// spanAction does what a link or phone popup item says.
+func (v *ChatView) spanAction(it popupItem) {
+	switch it.action {
 	case popupOpenLink:
 		if v.onOpenLink != nil {
-			v.onOpenLink(picked.url)
+			v.onOpenLink(it.url)
 		}
 	case popupCopyLink:
-		v.toClipboard(picked.url)
+		v.toClipboard(it.url)
 	case popupChatWith:
 		if v.onOpenPhoneChat != nil {
-			v.onOpenPhoneChat(picked.jid, picked.display)
+			v.onOpenPhoneChat(it.jid, it.display)
 		}
 	case popupCopyPhone:
-		v.toClipboard(picked.raw)
+		v.toClipboard(it.raw)
 	}
 }
 
@@ -1478,40 +1527,51 @@ func (v *ChatView) copyPicked() bool {
 	return text != "" && v.toClipboard(text)
 }
 
-// buildMenu makes the context menu: Copy copies the selected text, else the picked or focused
-// messages; Select picks the focused message. Dynamic items for detected links/phones on the
-// focused message are refreshed in menuAt.
-func (v *ChatView) buildMenu() error {
-	m, err := walk.NewMenu()
-	if err != nil {
-		return err
+// quickReactions are the message popup's one-click emoji, as WhatsApp offers them.
+var quickReactions = []string{"👍", "❤️", "😂", "😮", "😢", "🙏"}
+
+// messagePopupModel is the popup of message m, laid out as b: the reaction bar, the message's own
+// actions, those of the links and phone numbers in its text, then who reacted (sender names one).
+func messagePopupModel(m store.Message, b bubble, sender func(jid string) string) *linkPopupModel {
+	pm := &linkPopupModel{items: []popupItem{
+		{action: popupReply, icon: icons.IconReply, label: "Reply"},
+		{action: popupCopy, icon: icons.IconCopy, label: "Copy"},
+		{action: popupSelect, icon: icons.IconCheck, label: "Select"},
+	}}
+	if b.kind != kindSystem && m.Type != "revoked" {
+		pm.bar, pm.own = quickReactions, ownReaction(&m)
+		pm.items = append(pm.items, popupItem{action: popupReact, icon: icons.IconEmoji, label: "React"})
 	}
-	v.menu = m
-	v.canvas.Disposing().Attach(m.Dispose)
-	for _, it := range []struct {
-		text string
-		do   func()
-	}{
-		{"Reply\tCtrl+R", v.replyFocused},
-		{"Copy\tCtrl+C", func() { _ = v.copySelection() || v.copyPicked() }},
-		{"Select", func() {
-			if i := v.focusIndex(); i >= 0 && !v.picked[v.msgs[i].ID] {
-				v.togglePick(v.msgs[i].ID)
-				v.pickAnchor = v.msgs[i].ID
-			}
-		}},
-	} {
-		a := walk.NewAction()
-		if err := a.SetText(it.text); err != nil {
-			return err
+	urls, phones := messageLinkPhoneSpans(b)
+	for _, u := range urls {
+		open, cp := "Open link", "Copy link"
+		if len(urls) > 1 {
+			short := shortMenuLabel(u, 36)
+			open, cp = "Open "+short, "Copy "+short
 		}
-		a.Triggered().Attach(it.do)
-		if err := m.Actions().Add(a); err != nil {
-			return err
+		pm.items = append(pm.items, popupItem{action: popupOpenLink, icon: icons.IconExternal, label: open, url: u},
+			popupItem{action: popupCopyLink, icon: icons.IconCopy, label: cp, url: u})
+	}
+	for _, ph := range phones {
+		pm.items = append(pm.items, popupItem{action: popupPhoneActions, icon: icons.IconChat, label: "Phone actions: " + ph, raw: ph},
+			popupItem{action: popupCopyPhone, icon: icons.IconCopy, label: "Copy " + ph, raw: ph})
+	}
+	// shortcut: lists the first reactorsMax only; a dialog of its own would show a big group's all
+	const reactorsMax = 12
+	for k, r := range m.Reactions {
+		label := r.Emoji + "  You"
+		if user, _, _ := strings.Cut(r.SenderJID, "@"); user != m.AccountID {
+			label = r.Emoji + "  " + sender(r.SenderJID)
+		}
+		if k == reactorsMax {
+			label = fmt.Sprintf("and %d more", len(m.Reactions)-k)
+		}
+		pm.items = append(pm.items, popupItem{action: popupInfo, label: label, disabled: true})
+		if k == reactorsMax {
+			break
 		}
 	}
-	v.canvas.SetContextMenu(m)
-	return nil
+	return pm
 }
 
 // messageLinkPhoneSpans returns unique detected URLs and phone numbers on bubble b (capped for menus).
@@ -1541,91 +1601,81 @@ func shortMenuLabel(s string, maxRunes int) string {
 	return string(r[:max(1, maxRunes-1)]) + "…"
 }
 
-func (v *ChatView) refreshContextMenu(anchor win.POINT) {
-	if v.menu == nil {
-		return
-	}
-	acts := v.menu.Actions()
-	for _, a := range v.dynActions {
-		_ = acts.Remove(a)
-	}
-	v.dynActions = nil
-	i := v.focusIndex()
-	if i < 0 {
-		return
-	}
-	b := v.lay.cache[v.msgs[i].ID]
-	urls, phones := messageLinkPhoneSpans(b)
-	if len(urls) == 0 && len(phones) == 0 {
-		return
-	}
-	addAction := func(a *walk.Action) {
-		if err := acts.Add(a); err == nil {
-			v.dynActions = append(v.dynActions, a)
-		}
-	}
-	addItem := func(label string, fn func()) {
-		a := walk.NewAction()
-		if err := a.SetText(strings.ReplaceAll(label, "&", "&&")); err != nil {
-			return
-		}
-		a.Triggered().Attach(fn)
-		addAction(a)
-	}
-	addAction(walk.NewSeparatorAction())
-	for _, u := range urls {
-		openLbl, copyLbl := "Open link", "Copy link"
-		if len(urls) > 1 {
-			short := shortMenuLabel(u, 36)
-			openLbl, copyLbl = "Open "+short, "Copy "+short
-		}
-		addItem(openLbl, func() {
-			if v.onOpenLink != nil {
-				v.onOpenLink(u)
-			}
-		})
-		addItem(copyLbl, func() { v.toClipboard(u) })
-	}
-	for _, ph := range phones {
-		addItem("Phone actions: "+ph, func() {
-			v.showSpanPopup(spanTarget{kind: linkify.SpanPhone, raw: ph}, walk.Point{X: int(anchor.X), Y: int(anchor.Y)})
-		})
-		addItem("Copy "+ph, func() { v.toClipboard(ph) })
-	}
-}
-
-// menuAt decides where the context menu asked for at screen point (x, y) opens: at the pointer over a
-// message (which it focuses, dropping picks and selection that don't include it), at the focused
-// message from the keyboard (x and y are -1), nowhere else.
-func (v *ChatView) menuAt(x, y int32) (int32, int32, bool) {
-	h := v.canvas.Handle()
-	pt := win.POINT{X: x, Y: y}
-	if x == -1 && y == -1 {
-		i := v.focusIndex()
-		if i < 0 {
-			return 0, 0, false
-		}
-		b := v.lay.cache[v.msgs[i].ID].box
-		pt = win.POINT{X: int32(b.X + b.Width/2), Y: int32(max(0, min(v.view-1, v.screenY(i)+b.Height/2)))}
-		win.ClientToScreen(h, &pt)
-		v.refreshContextMenu(pt)
-		return pt.X, pt.Y, true
-	}
-	win.ScreenToClient(h, &pt)
-	i := v.hit(int(pt.X), int(pt.Y))
-	if i < 0 {
-		return 0, 0, false
+// openMessagePopup focuses message i, drops picks and a selection that don't include it, and shows
+// its popup at screen point pt.
+func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
+	if i < 0 || i >= len(v.msgs) {
+		return // the messages changed before a deferred open ran
 	}
 	v.setFocus(i)
 	focusOn(v.canvas)
 	if from, to, ok := v.selection(); !ok || i < from.msg || i > to.msg {
 		v.setSel(textMark{}, textMark{})
 	}
-	if !v.picked[v.msgs[i].ID] {
+	m := v.msgs[i]
+	if !v.picked[m.ID] {
 		v.setPicks(nil)
 	}
-	v.refreshContextMenu(win.POINT{X: x, Y: y})
-	return x, y, true
+	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender), pt, nil)
+	if !ok {
+		return
+	}
+	react := func(emoji string) {
+		if emoji == ownReaction(&m) {
+			emoji = "" // the same one again takes it back
+		}
+		if v.onReact != nil {
+			v.onReact(m, emoji)
+		}
+	}
+	switch it.action {
+	case popupReply:
+		v.triggerReply(m)
+	case popupCopy:
+		_ = v.copySelection() || v.copyPicked()
+	case popupSelect:
+		if !v.picked[m.ID] {
+			v.togglePick(m.ID)
+			v.pickAnchor = m.ID
+		}
+	case popupReact:
+		if v.pickEmoji != nil {
+			if e, ok := v.pickEmoji(); ok {
+				react(e)
+			}
+		}
+	case popupReactWith:
+		react(it.raw)
+	case popupPhoneActions:
+		v.showSpanPopup(spanTarget{kind: linkify.SpanPhone, raw: it.raw}, pt)
+	default:
+		v.spanAction(it)
+	}
+}
+
+// menuAt opens the message popup for a context-menu request at screen point (x, y): at the pointer
+// over a message, at the focused message from the keyboard (x and y are -1). The native menu never
+// opens.
+func (v *ChatView) menuAt(x, y int32) (int32, int32, bool) {
+	h := v.canvas.Handle()
+	pt := win.POINT{X: x, Y: y}
+	i := v.focusIndex()
+	if x == -1 && y == -1 {
+		if i < 0 {
+			return 0, 0, false
+		}
+		b := v.lay.cache[v.msgs[i].ID].box
+		pt = win.POINT{X: int32(b.X + b.Width/2), Y: int32(max(0, min(v.view-1, v.screenY(i)+b.Height/2)))}
+		win.ClientToScreen(h, &pt)
+	} else {
+		win.ScreenToClient(h, &pt)
+		if i = v.hit(int(pt.X), int(pt.Y)); i < 0 {
+			return 0, 0, false
+		}
+		pt = win.POINT{X: x, Y: y}
+	}
+	v.openMessagePopup(i, walk.Point{X: int(pt.X), Y: int(pt.Y)})
+	return 0, 0, false
 }
 
 // copySelection puts the selected text on the clipboard and reports whether there was any to copy.
@@ -1750,7 +1800,7 @@ func (v *ChatView) paint(c *walk.Canvas, ub walk.Rectangle) error {
 	first, last := v.visible()
 	for i := first; i < last; i++ {
 		m, b, dy := &v.msgs[i], v.lay.cache[v.msgs[i].ID], v.screenY(i)
-		if b.hidden || dy+b.box.Height+s(3) <= ub.Y || dy-s(3) >= ub.Y+ub.Height {
+		if b.hidden || dy+b.height()+s(3) <= ub.Y || dy-s(3) >= ub.Y+ub.Height {
 			continue
 		}
 		if v.picked[m.ID] || m.ID == v.glow {
@@ -1763,9 +1813,16 @@ func (v *ChatView) paint(c *walk.Canvas, ub walk.Rectangle) error {
 		if err := v.paintBubble(c, m, b, dy, sel, v.msgs[i:i+b.album]); err != nil {
 			return err
 		}
+		if r := b.chevron(s); m.ID == v.hover && r.Width > 0 {
+			r.Y += dy
+			if err := errors.Join(icons.FillRounded(c, r, s(4), theme.Color(bubbleColor(p, b.out))),
+				icons.Draw(c, icons.IconChevronDown, r, theme.Color(p.TextSecondary))); err != nil {
+				return err
+			}
+		}
 		if focused && m.ID == v.focus {
 			r := b.box
-			r = walk.Rectangle{X: r.X - s(3), Y: dy - s(3), Width: r.Width + s(6), Height: r.Height + s(6)}
+			r = walk.Rectangle{X: r.X - s(3), Y: dy - s(3), Width: r.Width + s(6), Height: b.height() + s(6)}
 			if err := focusRect(c, r, s(2), p.Text); err != nil {
 				return err
 			}
@@ -1789,7 +1846,7 @@ func (v *ChatView) paintPick(c *walk.Canvas, b bubble, dy int) error {
 	if err != nil {
 		return err
 	}
-	row := walk.Rectangle{Y: dy - s(2), Width: w, Height: b.box.Height + s(4)}
+	row := walk.Rectangle{Y: dy - s(2), Width: w, Height: b.height() + s(4)}
 	return errors.Join(c.FillRectanglePixels(tint, row), c.FillRectanglePixels(bar, walk.Rectangle{Width: s(3), Y: row.Y, Height: row.Height}))
 }
 
@@ -2022,6 +2079,14 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 	errs = append(errs, drawText(c, dpi, clock(m.Timestamp), metaPt, 0, secondary, at(b.time), rightText))
 	if icon, color, ok := tickFor(p, m.Status); ok && b.ticks.Width > 0 {
 		errs = append(errs, icons.Draw(c, icon, at(b.ticks), theme.Color(color)))
+	}
+	if b.reacts.Width > 0 { // a pill in the chat's colour ring, as if cut out of the bubble's edge
+		r := at(b.reacts)
+		ring := walk.Rectangle{X: r.X - s(2), Y: r.Y - s(2), Width: r.Width + s(4), Height: r.Height + s(4)}
+		errs = append(errs,
+			icons.FillRounded(c, ring, ring.Height/2, theme.Color(p.ChatBg)),
+			icons.FillRounded(c, r, r.Height/2, theme.Color(bubbleColor(p, false))),
+			drawText(c, dpi, b.reactText, namePt, 0, theme.Color(p.Text), r, centerText))
 	}
 	return errors.Join(errs...)
 }
