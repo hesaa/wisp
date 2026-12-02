@@ -730,7 +730,8 @@ func (b *searchBox) build(cue string) error {
 	}
 	b.edit.SetFont(font(10, 0))
 	return errors.Join(b.icon.SetMinMaxSize(walk.Size{Width: 34}, walk.Size{Width: 34}),
-		b.SetMinMaxSize(walk.Size{Height: 48}, walk.Size{Height: 48}), cueBanner(b.edit, cue), noBorder(b.edit))
+		b.SetMinMaxSize(walk.Size{Height: 48}, walk.Size{Height: 48}), cueBanner(b.edit, cue), noBorder(b.edit),
+		themedEditMenu(b.edit, func() theme.Palette { return *b.pal }))
 }
 
 // cueBanner sets the grey hint, kept while the box is focused and empty (walk's SetCueBanner hides it

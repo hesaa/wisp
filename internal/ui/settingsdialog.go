@@ -1255,6 +1255,18 @@ func (s *serial) drain() {
 // text, Cancel and the action button. The focus starts on Cancel; Esc cancels. It reports whether
 // the action was chosen.
 func Confirm(owner walk.Form, p theme.Palette, question, text, action string) (bool, error) {
+	return messageBox(owner, p, question, text, "Cancel", action, btnDanger)
+}
+
+// Alert tells of a problem in the same themed dialog as Confirm, with only an OK button.
+func Alert(owner walk.Form, p theme.Palette, title, text string) error {
+	_, err := messageBox(owner, p, title, text, "", "OK", btnPrimary)
+	return err
+}
+
+// messageBox is Confirm's dialog: cancelText names its Cancel button, none for ""; the focus starts on
+// it, else on the action button of kind.
+func messageBox(owner walk.Form, p theme.Palette, question, text, cancelText, action string, kind int) (bool, error) {
 	dlg, err := walk.NewDialogWithFixedSize(owner)
 	if err != nil {
 		return false, err
@@ -1284,17 +1296,23 @@ func Confirm(owner walk.Form, p theme.Palette, question, text, action string) (b
 	if err != nil {
 		return false, err
 	}
-	cancel, err := k.newButton(row, "Cancel", btnPlain, 100, dlg.Cancel)
+	var first *button
+	if cancelText != "" {
+		if first, err = k.newButton(row, cancelText, btnPlain, 100, dlg.Cancel); err != nil {
+			return false, err
+		}
+	}
+	act, err := k.newButton(row, action, kind, 130, dlg.Accept)
 	if err != nil {
 		return false, err
 	}
-	if _, err := k.newButton(row, action, btnDanger, 130, dlg.Accept); err != nil {
-		return false, err
+	if first == nil {
+		first = act
 	}
 	if err := errors.Join(fillRest(dlg, spacer), fillRest(row, gap), escCloses(dlg)); err != nil {
 		return false, err
 	}
-	dlg.Starting().Attach(func() { focusOn(cancel) })
+	dlg.Starting().Attach(func() { focusOn(first) })
 	dlg.SendMessage(win.WM_CHANGEUISTATE, win.UIS_INITIALIZE, 0)
 	logErr("confirm title bar", titleBar(dlg, isDark(p)))
 	return dlg.Run() == walk.DlgCmdOK, nil
@@ -1347,10 +1365,16 @@ func (k *kit) bgHex(header bool) string {
 	return k.pal.Sidebar
 }
 
-// themed gives w the palette's Sidebar (or Header) background, now and after palette changes.
+// themed gives w the palette's Sidebar (or Header) background, now and after palette changes; a
+// text box also gets the themed edit menu.
 func (k *kit) themed(w walk.Window, header bool) error {
 	k.bgs = append(k.bgs, themedBg{w, header})
-	return setBg(w, k.bgHex(header))
+	err := setBg(w, k.bgHex(header))
+	switch w.(type) {
+	case *walk.LineEdit, *walk.TextEdit:
+		err = errors.Join(err, themedEditMenu(w, func() theme.Palette { return k.pal }))
+	}
+	return err
 }
 
 // setPalette recolours everything k made.
