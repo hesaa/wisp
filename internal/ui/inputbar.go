@@ -182,7 +182,7 @@ func (b *InputBar) build() error {
 	}
 	b.notice.SetVisible(false)
 	if err := errors.Join(noBorder(b.edit), fillRest(b.Composite, b.field), fillRest(b.Composite, b.notice), fillRest(b.field, b.edit), enterSendsIn(b.edit, b.sendNow, b.boxKey, b.overPaint, b.pasteMedia),
-		b.edit.Accessibility().SetName("Type a message")); err != nil {
+		themedEditMenu(b.edit, func() theme.Palette { return b.pal }), b.edit.Accessibility().SetName("Type a message")); err != nil {
 		return err
 	}
 	enterHooks[b.edit.Handle()].mouse = b.boxMouse

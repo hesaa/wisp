@@ -40,6 +40,12 @@ const (
 	popupReact     // the emoji picker
 	popupReactWith // react with the emoji in raw
 	popupInfo      // a plain line (who reacted); always disabled
+	popupArchive   // the chat list's archive / unarchive
+	popupCut       // a text box's menu; it copies with popupCopy
+	popupPaste
+	popupSelectAll
+	popupOpenApp // the tray icon's menu
+	popupExit
 )
 
 type popupItem struct {
@@ -501,6 +507,61 @@ func (lp *linkPopup) paint(c *walk.Canvas, _ walk.Rectangle) error {
 		errs = append(errs, drawText(c, dpi, it.label, bodyPt, 0, fg, tr, leftText))
 	}
 	return errors.Join(errs...)
+}
+
+// runMenu shows a popup of model at screen point pt, owned by owner, until it closes and returns the
+// item picked; started, when not nil, gets the popup before it shows. Esc gives the focus back.
+func runMenu(owner walk.Form, p theme.Palette, model *linkPopupModel, pt walk.Point, started func(*linkPopup)) (popupItem, bool) {
+	lp, err := newLinkPopup(owner, p, pt, model)
+	if err != nil {
+		logErr("popup", err)
+		return popupItem{}, false
+	}
+	if started != nil {
+		started(lp)
+	}
+	opener := win.GetFocus()
+	res := lp.dlg.Run()
+	picked, esc := lp.picked, lp.esc
+	lp.model.close()
+	lp.dlg.Dispose()
+	if esc && opener != 0 {
+		win.SetFocus(opener)
+	}
+	if res != walk.DlgCmdOK || picked == nil {
+		return popupItem{}, false
+	}
+	return *picked, true
+}
+
+var trayMenuOpen bool // UI thread only
+
+// TrayMenu shows the tray icon's menu (Open, Exit) at the pointer and runs what was picked.
+func TrayMenu(owner walk.Form, p theme.Palette, onOpen, onExit func()) {
+	if trayMenuOpen {
+		return // a right click on the icon while it shows: it closes on its own
+	}
+	trayMenuOpen = true
+	defer func() { trayMenuOpen = false }()
+	var pt win.POINT
+	win.GetCursorPos(&pt)
+	m := &linkPopupModel{items: []popupItem{
+		{action: popupOpenApp, icon: icons.IconChat, label: "Open"},
+		{action: popupExit, icon: icons.IconClose, label: "Exit"},
+	}}
+	it, ok := runMenu(owner, p, m, walk.Point{X: int(pt.X), Y: int(pt.Y)}, func(lp *linkPopup) {
+		// over the taskbar, maybe with the window hidden: it comes to the front itself (a tray click
+		// allows that) and closes on any click away, not only one on the window
+		lp.dlg.Starting().Attach(func() { win.SetForegroundWindow(lp.dlg.Handle()) })
+		lp.dlg.Deactivating().Attach(func() { owner.Synchronize(lp.dismiss) })
+	})
+	switch {
+	case !ok:
+	case it.action == popupOpenApp:
+		onOpen()
+	case it.action == popupExit:
+		onExit()
+	}
 }
 
 func (lp *linkPopup) dismiss() {

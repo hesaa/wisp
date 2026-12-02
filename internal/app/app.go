@@ -443,7 +443,7 @@ func (a *App) Run() (reset bool, err error) {
 	a.mw.Show()
 	a.showPage() // the first page may have been picked before the window was visible
 	a.mw.Synchronize(func() {
-		tray, terr := notify.NewTray(a.mw, a.icon, "Wisp", a.restore, a.exit)
+		tray, terr := notify.NewTray(a.mw, a.icon, "Wisp", a.restore, func() { ui.TrayMenu(a.mw, a.pal, a.restore, a.exit) })
 		if terr != nil {
 			logErr("tray", terr)
 		} else {
@@ -1002,7 +1002,7 @@ func (a *App) alert(text string) {
 	if f := walk.App().ActiveForm(); f != nil {
 		owner = f
 	}
-	walk.MsgBox(owner, "Wisp", text, walk.MsgBoxIconWarning|walk.MsgBoxOK)
+	logErr("alert", ui.Alert(owner, a.pal, "Something went wrong", text))
 }
 
 // logErr logs a failure that has no caller to return it to.

@@ -850,9 +850,11 @@ func (v *MediaView) saveAs() {
 	// walk sets no default extension: a name typed without one gets the file's, if its type is chosen
 	if ext != "" && dlg.FilterIndex == 1 && filepath.Ext(dlg.FilePath) == "" {
 		dlg.FilePath += ext
-		if _, err := os.Stat(dlg.FilePath); err == nil && walk.MsgBox(v.Form(), "Save as",
-			filepath.Base(dlg.FilePath)+" already exists.\nDo you want to replace it?", walk.MsgBoxIconWarning|walk.MsgBoxYesNo) != walk.DlgCmdYes {
-			return
+		if _, err := os.Stat(dlg.FilePath); err == nil {
+			ok, err := Confirm(v.Form(), v.pal, "Replace file?", filepath.Base(dlg.FilePath)+" already exists.", "Replace")
+			if logErr("save as", err); !ok {
+				return
+			}
 		}
 	}
 	if strings.EqualFold(filepath.Clean(dlg.FilePath), filepath.Clean(src)) {
@@ -860,7 +862,7 @@ func (v *MediaView) saveAs() {
 	}
 	if err := copyFile(src, dlg.FilePath); err != nil {
 		logErr("save as", err)
-		walk.MsgBox(v.Form(), "Wisp", "This file was not saved: "+err.Error(), walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		logErr("save as", Alert(v.Form(), v.pal, "File not saved", err.Error()))
 	}
 }
 

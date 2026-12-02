@@ -1334,30 +1334,17 @@ func (v *ChatView) runPopup(model *linkPopupModel, pt walk.Point, started func(*
 	if owner == nil {
 		return popupItem{}, false
 	}
-	lp, err := newLinkPopup(owner, v.pal, pt, model)
-	if err != nil {
-		logErr("popup", err)
-		return popupItem{}, false
-	}
-	v.activePopup = lp
-	if started != nil {
-		started(lp)
-	}
-	opener := win.GetFocus()
-	res := lp.dlg.Run()
-	picked, esc := lp.picked, lp.esc
-	lp.model.close()
-	if v.activePopup == lp {
+	var cur *linkPopup
+	it, ok := runMenu(owner, v.pal, model, pt, func(lp *linkPopup) {
+		v.activePopup, cur = lp, lp
+		if started != nil {
+			started(lp)
+		}
+	})
+	if v.activePopup == cur {
 		v.activePopup = nil
 	}
-	lp.dlg.Dispose()
-	if esc && opener != 0 {
-		win.SetFocus(opener)
-	}
-	if res != walk.DlgCmdOK || picked == nil {
-		return popupItem{}, false
-	}
-	return *picked, true
+	return it, ok
 }
 
 // spanAction does what a link or phone popup item says.

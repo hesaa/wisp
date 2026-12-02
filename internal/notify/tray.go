@@ -27,10 +27,10 @@ type Tray struct {
 	d      *Dispatcher
 }
 
-// NewTray creates a visible tray icon. onOpen restores the window (left click or menu "Open"),
-// onExit quits. base is owned by the caller. Walk does not publish double-click, so a single
-// left click restores. Call on the UI thread.
-func NewTray(form walk.Form, base walk.Image, appName string, onOpen, onExit func()) (*Tray, error) {
+// NewTray creates a visible tray icon. onOpen restores the window (left click), onMenu shows its
+// menu (right click); the native menu stays empty, so it never opens. base is owned by the caller.
+// Walk does not publish double-click, so a single left click restores. Call on the UI thread.
+func NewTray(form walk.Form, base walk.Image, appName string, onOpen, onMenu func()) (*Tray, error) {
 	ni, err := walk.NewNotifyIcon(form)
 	if err != nil {
 		return nil, err
@@ -39,22 +39,12 @@ func NewTray(form walk.Form, base walk.Image, appName string, onOpen, onExit fun
 	t.d = newDispatcher(t)
 	fail := func(err error) (*Tray, error) { ni.Dispose(); return nil, err }
 
-	for _, item := range []struct {
-		text string
-		fn   func()
-	}{{"Open", onOpen}, {"Exit", onExit}} {
-		a := walk.NewAction()
-		if err := a.SetText(item.text); err != nil {
-			return fail(err)
-		}
-		a.Triggered().Attach(item.fn)
-		if err := ni.ContextMenu().Actions().Add(a); err != nil {
-			return fail(err)
-		}
-	}
 	ni.MouseUp().Attach(func(_, _ int, b walk.MouseButton) {
-		if b == walk.LeftButton {
+		switch b {
+		case walk.LeftButton:
 			onOpen()
+		case walk.RightButton:
+			onMenu()
 		}
 	})
 	if err := ni.SetIcon(base); err != nil {

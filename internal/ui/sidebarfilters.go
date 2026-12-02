@@ -163,25 +163,10 @@ func (s *Sidebar) newArchivedRow() (*walk.CustomWidget, error) {
 	return cw, nil
 }
 
-// archiveMenu gives the chat list a context menu (right click, or the menu key on the focused row)
+// archiveMenu gives the chat list a themed popup (right click, or the menu key on the focused row)
 // that archives or unarchives the row.
 func (s *Sidebar) archiveMenu() error {
 	l := s.list
-	menu, err := walk.NewMenu()
-	if err != nil {
-		return err
-	}
-	act := walk.NewAction()
-	var target store.Chat
-	act.Triggered().Attach(func() {
-		if s.onArchive != nil {
-			s.onArchive(target, !target.Archived)
-		}
-	})
-	if err := menu.Actions().Add(act); err != nil {
-		return err
-	}
-	l.SetContextMenu(menu)
 	takeContextMenu(l.CustomWidget, func(x, y int32) (int32, int32, bool) {
 		h := l.Handle()
 		var i int
@@ -199,13 +184,20 @@ func (s *Sidebar) archiveMenu() error {
 				return 0, 0, false
 			}
 		}
-		target = l.rows[i]
+		target := l.rows[i]
 		text := "Archive chat"
 		if target.Archived {
 			text = "Unarchive chat"
 		}
-		logErr("menu text", act.SetText(text))
-		return x, y, true
+		owner := l.Form()
+		if owner == nil {
+			return 0, 0, false
+		}
+		m := &linkPopupModel{items: []popupItem{{action: popupArchive, icon: icons.IconArchive, label: text}}}
+		if _, ok := runMenu(owner, s.pal, m, walk.Point{X: int(x), Y: int(y)}, nil); ok && s.onArchive != nil {
+			s.onArchive(target, !target.Archived)
+		}
+		return 0, 0, false // the native menu never opens
 	})
 	return nil
 }
