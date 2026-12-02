@@ -63,6 +63,13 @@ func TestContentMapsFormerlyUnsupportedKinds(t *testing.T) {
 		{"wrapped text", &waE2E.Message{GroupMentionedMessage: &waE2E.FutureProofMessage{
 			Message: &waE2E.Message{Conversation: proto.String("hi")}}}, TypeText, "hi", false},
 		{"enc reaction", &waE2E.Message{EncReactionMessage: &waE2E.EncReactionMessage{}}, "signal", "", true},
+		{"sd image parent", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{Caption: proto.String("tiba"),
+			ContextInfo: &waE2E.ContextInfo{PairedMediaType: waE2E.ContextInfo_SD_IMAGE_PARENT.Enum()}}}, TypeImage, "tiba", false},
+		{"hd image child", &waE2E.Message{AssociatedChildMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+			ImageMessage: &waE2E.ImageMessage{Caption: proto.String("tiba"),
+				ContextInfo: &waE2E.ContextInfo{PairedMediaType: waE2E.ContextInfo_HD_IMAGE_CHILD.Enum()}}}}}, TypeImage, "tiba", true},
+		{"hd video child", &waE2E.Message{VideoMessage: &waE2E.VideoMessage{
+			ContextInfo: &waE2E.ContextInfo{PairedMediaType: waE2E.ContextInfo_HD_VIDEO_CHILD.Enum()}}}, TypeVideo, "", true},
 		{"unknown", &waE2E.Message{}, TypeUnsupported, "", false},
 	} {
 		typ, body, _, skip := content(tc.m)

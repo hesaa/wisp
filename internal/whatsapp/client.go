@@ -925,9 +925,11 @@ func content(m *waE2E.Message) (typ, body string, media proto.Message, skip bool
 	case m.GetExtendedTextMessage() != nil:
 		return TypeText, m.GetExtendedTextMessage().GetText(), nil, false
 	case m.GetImageMessage() != nil:
-		return TypeImage, m.GetImageMessage().GetCaption(), m.GetImageMessage(), false
+		im := m.GetImageMessage()
+		return TypeImage, im.GetCaption(), im, pairedChild(im.GetContextInfo())
 	case m.GetVideoMessage() != nil:
-		return TypeVideo, m.GetVideoMessage().GetCaption(), m.GetVideoMessage(), false
+		v := m.GetVideoMessage()
+		return TypeVideo, v.GetCaption(), v, pairedChild(v.GetContextInfo())
 	case m.GetAudioMessage() != nil:
 		return TypeAudio, "", m.GetAudioMessage(), false
 	case m.GetDocumentMessage() != nil:
@@ -949,6 +951,19 @@ func content(m *waE2E.Message) (typ, body string, media proto.Message, skip bool
 		return "keep_in_chat", "", nil, true
 	}
 	return TypeUnsupported, "", nil, false
+}
+
+// pairedChild reports whether media is the second copy of a paired upload (an HD photo or video, a
+// motion photo's clip): WhatsApp sends it as its own message after the parent, which already shows it.
+// shortcut: the HD copy is dropped, not shown in place of the SD parent; swap the parent's media
+// for it if full-resolution downloads are wanted.
+func pairedChild(ci *waE2E.ContextInfo) bool {
+	switch ci.GetPairedMediaType() {
+	case waE2E.ContextInfo_HD_IMAGE_CHILD, waE2E.ContextInfo_HD_VIDEO_CHILD, waE2E.ContextInfo_MOTION_PHOTO_CHILD,
+		waE2E.ContextInfo_HEVC_VIDEO_CHILD, waE2E.ContextInfo_STREAMED_VIDEO_CHILD:
+		return true
+	}
+	return false
 }
 
 // videoNoteField marks a stored VideoMessage as a round video note. VideoMessage has no field
