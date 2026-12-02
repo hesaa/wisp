@@ -52,9 +52,10 @@ type attachPreview struct {
 // when it closed, with their captions, and whether Send was chosen. Files that cannot be sent say
 // why and are left out. Enter sends; Esc or the cross closes, after asking; in the strip Left and
 // Right choose a file, Delete (or the cross on its tile) takes it out and Insert adds more. reply,
-// when not nil, is the message the files answer, by author, shown over the caption.
-func previewAttachments(owner walk.Form, p theme.Palette, items []attachItem, reply *store.Message, author string) ([]attachItem, bool, error) {
-	v, err := buildAttachPreview(owner, p, items, reply, author)
+// when not nil, is the message the files answer, by author, shown over the caption; its cross
+// hides it and calls dropReply.
+func previewAttachments(owner walk.Form, p theme.Palette, items []attachItem, reply *store.Message, author string, dropReply func()) ([]attachItem, bool, error) {
+	v, err := buildAttachPreview(owner, p, items, reply, author, dropReply)
 	if err != nil {
 		return items, false, err
 	}
@@ -65,7 +66,7 @@ func previewAttachments(owner walk.Form, p theme.Palette, items []attachItem, re
 }
 
 // buildAttachPreview makes the preview dialog, not yet shown.
-func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem, reply *store.Message, author string) (v *attachPreview, err error) {
+func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem, reply *store.Message, author string, dropReply func()) (v *attachPreview, err error) {
 	dlg, err := walk.NewDialogWithFixedSize(owner)
 	if err != nil {
 		return nil, err
@@ -101,7 +102,7 @@ func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem, re
 	}
 
 	if reply != nil {
-		if err := v.replyRow(*reply, author); err != nil {
+		if err := v.replyRow(*reply, author, dropReply); err != nil {
 			return nil, err
 		}
 	}
@@ -218,8 +219,9 @@ func buildAttachPreview(owner walk.Form, p theme.Palette, items []attachItem, re
 	return v, nil
 }
 
-// replyRow adds the "Replying to" card for m over the caption, lined up with its field.
-func (v *attachPreview) replyRow(m store.Message, author string) error {
+// replyRow adds the "Replying to" card for m over the caption, lined up with its field. Its cross
+// hides the card and calls drop.
+func (v *attachPreview) replyRow(m store.Message, author string, drop func()) error {
 	row, err := v.k.newRow(v.dlg, replyBannerH)
 	if err != nil {
 		return err
@@ -239,6 +241,15 @@ func (v *attachPreview) replyRow(m store.Message, author string) error {
 		return err
 	}
 	v.k.canvases = append(v.k.canvases, card)
+	card.MouseDown().Attach(func(x, _ int, btn walk.MouseButton) {
+		if btn == walk.LeftButton && x >= card.ClientBoundsPixels().Width-card.IntFrom96DPI(replyCloseW) {
+			row.SetVisible(false)
+			if drop != nil {
+				drop()
+			}
+		}
+		focusOn(v.caption)
+	})
 	if err := errors.Join(card.SetMinMaxSize(walk.Size{Height: replyBannerH - 6}, walk.Size{Height: replyBannerH - 6}),
 		fillRest(row, card)); err != nil {
 		return err

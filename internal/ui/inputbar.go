@@ -483,7 +483,6 @@ func (b *InputBar) paintMentions(c *walk.Canvas, _ walk.Rectangle) error {
 
 func (b *InputBar) paintBanner(c *walk.Canvas, _ walk.Rectangle) error {
 	p, r, dpi := b.pal, b.banner.ClientBoundsPixels(), b.banner.DPI()
-	s := scaler(dpi)
 	bg, err := brushFor(p.Sidebar)
 	if err != nil {
 		return err
@@ -491,12 +490,12 @@ func (b *InputBar) paintBanner(c *walk.Canvas, _ walk.Rectangle) error {
 	if err := c.FillRectanglePixels(bg, r); err != nil || b.reply == nil {
 		return err
 	}
-	return errors.Join(paintReplyQuote(c, p, dpi, r.Width-s(replyCloseW), *b.reply, b.replyAuthor),
-		drawText(c, dpi, "×", 13, 0, theme.Color(p.TextSecondary), walk.Rectangle{X: r.Width - s(replyCloseW), Width: s(replyCloseW), Height: s(replyBannerH - 6)}, centerText))
+	return paintReplyQuote(c, p, dpi, r.Width, *b.reply, b.replyAuthor)
 }
 
-// paintReplyQuote draws the accent bar and the "Replying to author" lines for m, w pixels wide from
-// the top left; the reply banner and the attachment preview share it.
+// paintReplyQuote draws the accent bar, the "Replying to author" lines for m and the cross that
+// drops the reply at the right, w pixels wide from the top left; the reply banner and the
+// attachment preview share it.
 func paintReplyQuote(c *walk.Canvas, p theme.Palette, dpi, w int, m store.Message, author string) error {
 	s := scaler(dpi)
 	bar, err := brushFor(p.Accent)
@@ -505,13 +504,14 @@ func paintReplyQuote(c *walk.Canvas, p theme.Palette, dpi, w int, m store.Messag
 	}
 	body, _, _ := formatText(m.Body, nil) // without *bold*'s stars and the like
 	snippet := cmp.Or(strings.Join(strings.Fields(body), " "), quotedKinds[m.Type], "Message")
-	line := walk.Rectangle{X: s(quotePadL), Width: w - s(quotePadL), Height: s(18)}
+	line := walk.Rectangle{X: s(quotePadL), Width: w - s(quotePadL) - s(replyCloseW), Height: s(18)}
 	second := line
 	second.Y = s(18)
 	return errors.Join(
 		c.FillRectanglePixels(bar, walk.Rectangle{Width: s(3), Height: s(replyBannerH - 6)}),
 		drawText(c, dpi, "Replying to "+author, namePt, walk.FontBold, theme.Color(p.Accent), line, leftText),
-		drawText(c, dpi, snippet, namePt, 0, theme.Color(p.TextSecondary), second, leftText))
+		drawText(c, dpi, snippet, namePt, 0, theme.Color(p.TextSecondary), second, leftText),
+		drawText(c, dpi, "×", 13, 0, theme.Color(p.TextSecondary), walk.Rectangle{X: w - s(replyCloseW), Width: s(replyCloseW), Height: s(replyBannerH - 6)}, centerText))
 }
 
 func (b *InputBar) paintLinkBanner(c *walk.Canvas, _ walk.Rectangle) error {
