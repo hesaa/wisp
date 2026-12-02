@@ -245,7 +245,7 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 				}
 			}
 			if userRemoved {
-				body := "You're no longer a member of this group"
+				body := store.NotMemberNotice
 				if e.Sender != nil && e.Sender.User != id && e.Sender.User != "" {
 					removerName := e.Sender.User
 					m.peopleMu.RLock()

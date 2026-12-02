@@ -99,3 +99,38 @@ func TestRedeliveredUnsupportedIsReplacedNotCountedNew(t *testing.T) {
 		t.Fatal("supported row deleted")
 	}
 }
+
+func TestMigrateV6FixesMadeUpRemovalNotices(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wa-v6.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(schemaV1 + schemaV2 + schemaV3 + schemaV4 + schemaV5 + schemaV6 + `
+		PRAGMA user_version = 6;
+		INSERT INTO chats (account_id, jid, last_message_ts) VALUES ('a', 'g1@g.us', 9000), ('a', 'g2@g.us', 300);
+		INSERT INTO messages (account_id, chat_jid, id, timestamp, message_type, body) VALUES
+			('a', 'g1@g.us', 'm1', 100, 'text', 'hi'),
+			('a', 'g1@g.us', 'sys_1', 9000, 'system', '~ Jun - HollaTeam removed you'),
+			('a', 'g2@g.us', 'sys_2', 300, 'system', '~ Ann removed you');`); err != nil {
+		raw.Close()
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if m, ok, err := db.GetMessage("a", "g1@g.us", "sys_1"); err != nil || !ok || m.Body != NotMemberNotice || m.Timestamp != 100 {
+		t.Fatalf("made-up notice = %+v (%v), want the plain notice at 100", m, err)
+	}
+	if m, _, _ := db.GetMessage("a", "g2@g.us", "sys_2"); m.Body != "~ Ann removed you" {
+		t.Fatalf("a real removal notice changed: %q", m.Body)
+	}
+	chats, err := db.ListChats("a")
+	if err != nil || len(chats) != 2 || chats[0].JID != "g2@g.us" || chats[1].LastMessageTS != 100 {
+		t.Fatalf("chats = %+v (%v), want g1 back at 100, below g2", chats, err)
+	}
+}
