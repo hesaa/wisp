@@ -48,6 +48,8 @@ const (
 	popupExit
 	popupDeleteForMe // the message popup's deletes
 	popupDeleteForAll
+	popupForward // the message popup's forward (of the picked messages) and edit
+	popupEdit
 )
 
 type popupItem struct {

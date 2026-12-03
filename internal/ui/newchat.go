@@ -13,12 +13,12 @@ import (
 	"wa-go/internal/whatsapp"
 )
 
-// RunNewChat shows the modal New Chat picker over owner: the account's chats and address-book
+// RunNewChat shows the modal New Chat picker, headed title, over owner: the account's chats and address-book
 // contacts filtered as the user types, plus a "start a new chat" row when the input is a phone
 // number. Clicking a row, Enter on the focused row, or Enter in the search box (the first visible
 // row) calls onPick with its chat JID; Down moves from the search box into the list; Esc or closing
 // calls nothing. UI-thread only.
-func RunNewChat(owner walk.Form, p theme.Palette, chats []store.Chat, contacts []whatsapp.Contact, onPick func(jid string), d ...*Directory) error {
+func RunNewChat(owner walk.Form, p theme.Palette, title string, chats []store.Chat, contacts []whatsapp.Contact, onPick func(jid string), d ...*Directory) error {
 	var dir *Directory
 	if len(d) > 0 {
 		dir = d[0]
@@ -28,7 +28,7 @@ func RunNewChat(owner walk.Form, p theme.Palette, chats []store.Chat, contacts [
 		return err
 	}
 	defer dlg.Dispose()
-	if err := errors.Join(setBg(dlg, p.Sidebar), dlg.SetTitle("New chat"), setBox(dlg, walk.NewVBoxLayout(), walk.Margins{VNear: 8}),
+	if err := errors.Join(setBg(dlg, p.Sidebar), dlg.SetTitle(title), setBox(dlg, walk.NewVBoxLayout(), walk.Margins{VNear: 8}),
 		dlg.SetMinMaxSize(walk.Size{Width: 360, Height: 520}, walk.Size{})); err != nil {
 		return err
 	}

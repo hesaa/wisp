@@ -188,7 +188,11 @@ func crlf(s string) string {
 
 // offer shows items in the preview and, confirmed, hands the sendable ones to OnAttach.
 func (b *InputBar) offer(items []attachItem) {
-	items, send, err := previewAttachments(b.Form(), b.pal, items, b.reply, b.replyAuthor, b.ClearReply)
+	reply := b.reply
+	if b.editing {
+		reply = nil // the files go as messages of their own, not as the edit
+	}
+	items, send, err := previewAttachments(b.Form(), b.pal, items, reply, b.replyAuthor, b.ClearReply)
 	logErr("attachment preview", err)
 	done := func() {
 		for _, it := range items {

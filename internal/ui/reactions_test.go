@@ -88,7 +88,7 @@ func TestMessagePopupModel(t *testing.T) {
 	m := store.Message{AccountID: "62811", Type: "text", Reactions: []store.Reaction{
 		{SenderJID: "62811@s.whatsapp.net", Emoji: "😂"}, {SenderJID: "62822@s.whatsapp.net", Emoji: "👍"},
 	}}
-	pm := messagePopupModel(m, bubble{kind: kindText}, func(jid string) string { return "Bob" }, false)
+	pm := messagePopupModel(m, bubble{kind: kindText}, func(jid string) string { return "Bob" }, msgActs{})
 	var labels []string
 	for _, it := range pm.items {
 		labels = append(labels, it.label)
@@ -109,14 +109,24 @@ func TestMessagePopupModel(t *testing.T) {
 		t.Error("past the bar picked something")
 	}
 	m.Type, m.Reactions = "revoked", nil
-	if pm := messagePopupModel(m, bubble{kind: kindText}, nil, false); len(pm.bar) != 0 || len(pm.items) != 4 {
+	if pm := messagePopupModel(m, bubble{kind: kindText}, nil, msgActs{}); len(pm.bar) != 0 || len(pm.items) != 4 {
 		t.Errorf("a deleted message takes reactions: %+v", pm)
 	}
 	m.Type = "text"
-	if pm := messagePopupModel(m, bubble{kind: kindText}, nil, true); pm.items[len(pm.items)-1].action != popupDeleteForAll {
+	if pm := messagePopupModel(m, bubble{kind: kindText}, nil, msgActs{revocable: true}); pm.items[len(pm.items)-1].action != popupDeleteForAll {
 		t.Errorf("a revocable message lacks Delete for everyone: %+v", pm.items)
 	}
-	if pm := messagePopupModel(m, bubble{kind: kindSystem}, nil, false); slices.ContainsFunc(pm.items, func(it popupItem) bool { return it.action == popupDeleteForMe }) {
+	if pm := messagePopupModel(m, bubble{kind: kindSystem}, nil, msgActs{}); slices.ContainsFunc(pm.items, func(it popupItem) bool { return it.action == popupDeleteForMe }) {
 		t.Errorf("a system notice offers a delete: %+v", pm.items)
+	}
+	labels = nil
+	for _, it := range messagePopupModel(m, bubble{kind: kindText}, nil, msgActs{editable: true, forward: 1}).items[:4] {
+		labels = append(labels, it.label)
+	}
+	if got := strings.Join(labels, "|"); got != "Reply|Forward|Edit|Copy" {
+		t.Errorf("own message items %q", got)
+	}
+	if pm := messagePopupModel(m, bubble{kind: kindText}, nil, msgActs{forward: 3}); pm.items[1].label != "Forward 3 messages" {
+		t.Errorf("picked forward: %+v", pm.items[1])
 	}
 }

@@ -406,6 +406,10 @@ func (a *App) send(text string) {
 		return // nothing is shown, opened or sent behind the lock page
 	}
 	c := a.v.open
+	if m, ok := a.bar.TakeEdit(); ok {
+		a.sendEdit(c, m, text)
+		return
+	}
 	a.v.clearDraft(c)
 	a.side.Model().SetDraft(c.jid, "")
 	reply := a.takeReply()
@@ -465,6 +469,58 @@ func (a *App) react(m store.Message, emoji string) {
 		return
 	}
 	a.sendOff("Reaction not sent", func(ctx context.Context) error { return a.mgr.React(ctx, m, emoji) }, netTimeout, nil)
+}
+
+// startEdit puts the user's own message m of the open chat in the input bar to be edited.
+func (a *App) startEdit(m store.Message) {
+	if a.locked || !replyAllowed(m, a.v.open, a.v.loaded) {
+		return
+	}
+	a.bar.SetEdit(m)
+	a.bar.Focus()
+}
+
+// sendEdit makes text the new text of the user's message m in chat c; a failed edit goes back in
+// the bar while c stays open. The bubble follows when the manager stores it (whatsapp.RevisedEvent).
+// shortcut: plain text only; @mentions and link previews of the new text are not sent.
+func (a *App) sendEdit(c chatRef, m store.Message, text string) {
+	a.sendOff("Message not edited", func(ctx context.Context) error { return a.mgr.Edit(ctx, m, text) }, netTimeout, func() {
+		if a.v.open == c {
+			a.bar.SetEdit(m)
+			a.bar.SetDraft(text)
+		}
+	})
+}
+
+// forwardMessages asks for a chat of the same account and forwards msgs there, oldest first, one
+// after another so they arrive in order. The open chat stays open.
+func (a *App) forwardMessages(msgs []store.Message) {
+	if a.locked || len(msgs) == 0 {
+		return
+	}
+	acct := msgs[0].AccountID
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), netTimeout)
+		contacts, err := a.mgr.Contacts(ctx, acct)
+		cancel()
+		a.mw.Synchronize(func() {
+			logErr("contacts", err) // the picker still lists the chats
+			if acct != a.v.active || a.locked {
+				return
+			}
+			logErr("forward", ui.RunNewChat(a.mw, a.pal, "Forward to", a.side.Model().Chats(), contacts, func(jid string) {
+				a.sendOff("Message not forwarded", func(ctx context.Context) error {
+					var errs []error
+					for _, m := range msgs {
+						if _, err := a.mgr.Forward(ctx, m, jid); err != nil {
+							errs = append(errs, err)
+						}
+					}
+					return errors.Join(errs...)
+				}, netTimeout*time.Duration(len(msgs)), nil)
+			}))
+		})
+	}()
 }
 
 // deleteMessage deletes m, after asking, for everyone or only from the user's own devices.
@@ -648,7 +704,7 @@ func (a *App) newChat() {
 			if acct != a.v.active || a.locked {
 				return
 			}
-			logErr("new chat", ui.RunNewChat(a.mw, a.pal, a.side.Model().Chats(), contacts, func(jid string) {
+			logErr("new chat", ui.RunNewChat(a.mw, a.pal, "New chat", a.side.Model().Chats(), contacts, func(jid string) {
 				a.openChat(acct, jid, contactName(contacts, jid))
 			}))
 		})

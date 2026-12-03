@@ -894,6 +894,7 @@ func toStoreMessage(id string, info types.MessageInfo, m *waE2E.Message) (msg st
 		if exp := ci.GetExpiration(); exp > 0 { // disappearing messages: honoured here too
 			msg.ExpiresAt = msg.Timestamp + int64(exp)
 		}
+		msg.Forwarded = ci.GetIsForwarded()
 	}
 	switch {
 	case typ == TypeUnsupported:
@@ -1191,6 +1192,8 @@ func contextInfo(m *waE2E.Message) *waE2E.ContextInfo {
 		return m.GetDocumentMessage().GetContextInfo()
 	case m.GetStickerMessage() != nil:
 		return m.GetStickerMessage().GetContextInfo()
+	case m.GetPtvMessage() != nil:
+		return m.GetPtvMessage().GetContextInfo()
 	}
 	return nil
 }
@@ -1211,6 +1214,12 @@ func contextOf(m *waE2E.Message) *waE2E.ContextInfo {
 		ci = &m.VideoMessage.ContextInfo
 	case m.DocumentMessage != nil:
 		ci = &m.DocumentMessage.ContextInfo
+	case m.AudioMessage != nil:
+		ci = &m.AudioMessage.ContextInfo
+	case m.StickerMessage != nil:
+		ci = &m.StickerMessage.ContextInfo
+	case m.PtvMessage != nil:
+		ci = &m.PtvMessage.ContextInfo
 	default:
 		return nil
 	}

@@ -236,7 +236,7 @@ func (v *attachPreview) replyRow(m store.Message, author string, drop func()) er
 		if err != nil {
 			return err
 		}
-		return errors.Join(c.FillRectanglePixels(bg, r), paintReplyQuote(c, v.k.pal, dpi, r.Width, m, author))
+		return errors.Join(c.FillRectanglePixels(bg, r), paintReplyQuote(c, v.k.pal, dpi, r.Width, m, "Replying to "+author))
 	}); err != nil {
 		return err
 	}
