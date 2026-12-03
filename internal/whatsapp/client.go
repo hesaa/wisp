@@ -228,6 +228,13 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 			return err
 		}
 		return m.setArchived(id, chat.String(), e.Action.GetArchived())
+	case *events.DeleteForMe:
+		log.Printf("whatsapp [%s]: delete_for_me recv chat=%s id=%s", id, e.ChatJID, e.MessageID)
+		chat, err := toPN(ctx, cli, e.ChatJID, types.EmptyJID)
+		if err != nil {
+			return err
+		}
+		return m.deleteStored(id, chat.String(), e.MessageID)
 	case *events.JoinedGroup:
 		log.Printf("whatsapp [%s]: joined_group recv jid=%s name=%q", id, e.JID, e.Name)
 		return m.nameChat(id, e.JID, e.Name)

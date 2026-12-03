@@ -50,6 +50,7 @@ const (
 	IconCut       // scissors
 	IconPaste     // clipboard
 	IconSelectAll // box with a tick
+	IconTrash     // bin with a lid: delete a message
 )
 
 const (
@@ -173,6 +174,7 @@ var definitions = map[Icon][]op{
 	IconCut:       {ellipse(4, 14, 6, 6), ellipse(14, 14, 6, 6), poly(9, 14.5, 17, 4), poly(15, 14.5, 7, 4)},
 	IconPaste:     {poly(8, 5, 5, 5, 5, 21, 19, 21, 19, 5, 16, 5), poly(8, 3, 16, 3, 16, 7, 8, 7, 8, 3)},
 	IconSelectAll: {poly(4, 4, 20, 4, 20, 20, 4, 20, 4, 4), poly(8, 12, 11, 15, 16, 9)},
+	IconTrash:     {poly(4, 6.5, 20, 6.5), poly(9.5, 6.5, 9.5, 4, 14.5, 4, 14.5, 6.5), poly(6, 6.5, 7, 20, 17, 20, 18, 6.5), poly(10, 10, 10, 16.5), poly(14, 10, 14, 16.5)},
 }
 
 func speaker() op { return poly(3, 9.5, 7, 9.5, 12, 5, 12, 19, 7, 14.5, 3, 14.5, 3, 9.5) }

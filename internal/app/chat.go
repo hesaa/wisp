@@ -467,6 +467,27 @@ func (a *App) react(m store.Message, emoji string) {
 	a.sendOff("Reaction not sent", func(ctx context.Context) error { return a.mgr.React(ctx, m, emoji) }, netTimeout, nil)
 }
 
+// deleteMessage deletes m, after asking, for everyone or only from the user's own devices.
+func (a *App) deleteMessage(m store.Message, everyone bool) {
+	if a.locked || !replyAllowed(m, a.v.open, a.v.loaded) {
+		return
+	}
+	question, text := "Delete for me?", "The message is removed from your devices. Others in the chat still see it."
+	if everyone {
+		question, text = "Delete for everyone?", "Everyone in the chat sees \"This message was deleted\" in its place."
+	}
+	ok, err := ui.Confirm(a.mw, a.pal, question, text, "Delete")
+	if logErr("delete confirm", err); !ok {
+		return
+	}
+	a.sendOff("Message not deleted", func(ctx context.Context) error {
+		if everyone {
+			return a.mgr.Revoke(ctx, m)
+		}
+		return a.mgr.DeleteForMe(ctx, m)
+	}, netTimeout, nil)
+}
+
 // replyAuthor names m's sender for the reply banner.
 func (a *App) replyAuthor(m store.Message) string {
 	if m.FromMe {

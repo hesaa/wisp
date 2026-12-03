@@ -166,6 +166,28 @@ func (d *DB) DeleteUnsupported(accountID, chatJID, id string) error {
 	return err
 }
 
+// DeleteMessage removes a stored message and its reactions (delete for me) and reports whether it
+// was stored.
+func (d *DB) DeleteMessage(accountID, chatJID, id string) (bool, error) {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM messages WHERE account_id = ? AND chat_jid = ? AND id = ?`, accountID, chatJID, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM reactions WHERE account_id = ? AND chat_jid = ? AND message_id = ?`, accountID, chatJID, id); err != nil {
+		return false, err
+	}
+	return n > 0, tx.Commit()
+}
+
 // UnsupportedTimelines returns every message of the chats of accountID that hold an "unsupported"
 // message, by chat, newest first; status broadcasts are left out.
 func (d *DB) UnsupportedTimelines(accountID string) ([]Message, error) {

@@ -32,6 +32,11 @@ func (a *App) handle(evt any) {
 	case whatsapp.RevisedEvent:
 		a.reload(chatRef{e.AccountID, e.ChatJID}, []string{e.ID})
 		a.reloadList(e.AccountID) // the edited or deleted message may be the chat's snippet
+	case whatsapp.DeletedEvent:
+		if a.chat != nil { // Remove ignores a chat that isn't open
+			a.chat.Remove(e.AccountID, e.ChatJID, e.ID)
+		}
+		a.reloadList(e.AccountID) // the deleted message may be the chat's snippet
 	case whatsapp.ReactionEvent:
 		a.reload(chatRef{e.AccountID, e.ChatJID}, []string{e.ID})
 		a.reloadList(e.AccountID) // the list shows the newest reaction

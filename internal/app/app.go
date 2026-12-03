@@ -42,6 +42,8 @@ type Backend interface {
 	SendText(ctx context.Context, accountID, chatJID, text string, reply *store.Message, mentions []string) (store.Message, error)
 	SendTextWithPreview(ctx context.Context, accountID, chatJID, text string, reply *store.Message, mentions []string, preview *whatsapp.LinkPreview) (store.Message, error)
 	React(ctx context.Context, msg store.Message, emoji string) error
+	Revoke(ctx context.Context, msg store.Message) error
+	DeleteForMe(ctx context.Context, msg store.Message) error
 	Archive(ctx context.Context, accountID, chatJID string, archive bool, lastTS int64) error
 	CheckPhones(ctx context.Context, accountID string, phones []string) (map[string]whatsapp.PhoneStatus, error)
 	SendMedia(ctx context.Context, accountID, chatJID, path, caption string, reply *store.Message) (store.Message, error)
@@ -365,6 +367,7 @@ func (a *App) build() error {
 	a.chat.OnOpenInfo(a.openInfo)
 	a.chat.OnReply(a.reply)
 	a.chat.OnReact(a.react)
+	a.chat.OnDelete(func(m store.Message) bool { return whatsapp.Revocable(m, time.Now()) }, a.deleteMessage)
 	a.chat.SetEmojiPicker(a.bar.ChooseEmoji)
 	a.chat.OnHasMessage(a.hasMessage)
 	a.bar.OnSend(a.send)

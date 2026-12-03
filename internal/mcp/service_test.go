@@ -77,7 +77,18 @@ type fakeSender struct {
 	textCalls  []sendTextCall
 	mediaCalls []sendMediaCall
 	sendErr    error
-	downloaded string // path DownloadMedia returns
+	downloaded string   // path DownloadMedia returns
+	deletes    []string // "everyone:<id>" or "me:<id>", one per Revoke / DeleteForMe call
+}
+
+func (f *fakeSender) Revoke(_ context.Context, msg store.Message) error {
+	f.deletes = append(f.deletes, "everyone:"+msg.ID)
+	return nil
+}
+
+func (f *fakeSender) DeleteForMe(_ context.Context, msg store.Message) error {
+	f.deletes = append(f.deletes, "me:"+msg.ID)
+	return nil
 }
 
 func (f *fakeSender) DownloadMedia(_ context.Context, msg store.Message) (string, error) {
@@ -149,8 +160,8 @@ func callJSON(t *testing.T, svc *Service, name string, args any, out any) ToolRe
 
 func TestListAccounts(t *testing.T) {
 	svc := NewService(&fakeStore{}, &fakeSender{accounts: []string{"15550001", "15550002"}})
-	if len(svc.Tools()) != 6 {
-		t.Fatalf("got %d tools, want 6", len(svc.Tools()))
+	if len(svc.Tools()) != 7 {
+		t.Fatalf("got %d tools, want 7", len(svc.Tools()))
 	}
 	var out struct {
 		Accounts []string `json:"accounts"`
@@ -781,5 +792,56 @@ func TestPrepareAndConfirmSend_ReplyTo(t *testing.T) {
 	}
 	if len(svc.pending) != 0 {
 		t.Fatalf("rejected prepare left %d pending sends", len(svc.pending))
+	}
+}
+
+func TestPrepareAndConfirmDelete(t *testing.T) {
+	const chat = "15551234567@s.whatsapp.net"
+	now := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	st := &fakeStore{messages: map[string]map[string][]store.Message{"acct1": {chat: {
+		{ID: "own", AccountID: "acct1", ChatJID: chat, FromMe: true, Type: "text", Body: "mine", Timestamp: now.Add(-time.Hour).Unix()},
+		{ID: "old", AccountID: "acct1", ChatJID: chat, FromMe: true, Type: "text", Body: "old", Timestamp: now.Add(-61 * time.Hour).Unix()},
+		{ID: "theirs", AccountID: "acct1", ChatJID: chat, SenderJID: chat, Type: "text", Body: "hi", Timestamp: now.Unix()},
+	}}}}
+	wa := &fakeSender{accounts: []string{"acct1"}}
+	svc := NewService(st, wa)
+	svc.now = func() time.Time { return now }
+
+	prepare := func(id, mode string) (ToolResult, string) {
+		t.Helper()
+		var prep struct {
+			Status       string `json:"status"`
+			ConfirmToken string `json:"confirm_token"`
+		}
+		res := callJSON(t, svc, "prepare_delete", map[string]any{"chat_jid": chat, "message_id": id, "mode": mode}, &prep)
+		return res, prep.ConfirmToken
+	}
+	for _, c := range [][2]string{{"theirs", "everyone"}, {"old", "everyone"}, {"missing", "me"}, {"own", "all"}} {
+		if res, _ := prepare(c[0], c[1]); !res.IsError {
+			t.Errorf("prepare_delete %s %s succeeded", c[0], c[1])
+		}
+	}
+	if len(wa.deletes) != 0 {
+		t.Fatalf("prepare deleted: %v", wa.deletes)
+	}
+
+	for _, c := range [][2]string{{"own", "everyone"}, {"theirs", "me"}} {
+		res, token := prepare(c[0], c[1])
+		if res.IsError || token == "" {
+			t.Fatalf("prepare_delete %s %s: %+v", c[0], c[1], res)
+		}
+		var conf struct {
+			Status string `json:"status"`
+			Mode   string `json:"mode"`
+		}
+		if res := callJSON(t, svc, "confirm_send", map[string]any{"confirm_token": token}, &conf); res.IsError || conf.Status != "deleted" || conf.Mode != c[1] {
+			t.Fatalf("confirm %s: %+v %+v", c[0], res, conf)
+		}
+		if res := callJSON(t, svc, "confirm_send", map[string]any{"confirm_token": token}, nil); !res.IsError {
+			t.Fatal("token replay deleted again")
+		}
+	}
+	if want := []string{"everyone:own", "me:theirs"}; !slices.Equal(wa.deletes, want) {
+		t.Errorf("deletes %v, want %v", wa.deletes, want)
 	}
 }

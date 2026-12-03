@@ -35,6 +35,8 @@ func (stubSender) SendText(context.Context, string, string, string, *store.Messa
 	return store.Message{}, nil
 }
 func (stubSender) DownloadMedia(context.Context, store.Message) (string, error) { return "", nil }
+func (stubSender) Revoke(context.Context, store.Message) error                  { return nil }
+func (stubSender) DeleteForMe(context.Context, store.Message) error             { return nil }
 
 func (stubSender) SendMedia(context.Context, string, string, string, string, *store.Message) (store.Message, error) {
 	return store.Message{}, nil
