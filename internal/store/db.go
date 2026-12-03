@@ -9,7 +9,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 7
+const schemaVersion = 8
 
 // unread_count is deliberately not stored on chats: it is derived from messages,
 // so it cannot drift from the data.
@@ -116,6 +116,11 @@ UPDATE chats SET last_message_ts = (SELECT MAX(m.timestamp) FROM messages m WHER
 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.account_id = chats.account_id AND m.chat_jid = chats.jid
 	AND m.message_type = 'system' AND m.body = 'You''re no longer a member of this group');`
 
+// Additive: a message is marked edited (by its author) or forwarded (from another chat).
+const schemaV8 = `
+ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;`
+
 // DB wraps the SQLite handle.
 type DB struct{ sql *sql.DB }
 
@@ -189,6 +194,11 @@ func (d *DB) migrate() error {
 	}
 	if v < 7 {
 		if _, err := tx.Exec(schemaV7); err != nil {
+			return err
+		}
+	}
+	if v < 8 {
+		if _, err := tx.Exec(schemaV8); err != nil {
 			return err
 		}
 	}

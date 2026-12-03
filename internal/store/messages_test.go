@@ -776,3 +776,32 @@ func TestDeleteMessageDropsItsReactions(t *testing.T) {
 		t.Errorf("m2 changed: %+v %v", m2, ok)
 	}
 }
+
+func TestEditedAndForwardedFlags(t *testing.T) {
+	db := openTest(t)
+	for _, m := range []Message{
+		{ID: "e", ChatJID: "c1", AccountID: acct, Timestamp: 1000, Type: "text", Body: "old", Status: StatusSent, FromMe: true},
+		{ID: "r", ChatJID: "c1", AccountID: acct, Timestamp: 1001, Type: "text", Body: "gone", Status: StatusSent, FromMe: true},
+		{ID: "f", ChatJID: "c1", AccountID: acct, Timestamp: 1002, Type: "text", Body: "fwd", Status: StatusReceived, Forwarded: true},
+	} {
+		if _, err := db.InsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ReviseMessage(acct, "c1", "e", "", "new", LinkPreview{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReviseMessage(acct, "c1", "r", "revoked", "", LinkPreview{}); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][2]bool{"e": {true, false}, "r": {false, false}, "f": {false, true}} // edited, forwarded
+	for id, w := range want {
+		g, _, err := db.GetMessage(acct, "c1", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g.Edited != w[0] || g.Forwarded != w[1] {
+			t.Errorf("%s: edited=%v forwarded=%v, want %v", id, g.Edited, g.Forwarded, w)
+		}
+	}
+}

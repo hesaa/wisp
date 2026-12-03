@@ -115,6 +115,10 @@ type ChatView struct {
 	onReact           func(m store.Message, emoji string)
 	onDelete          func(m store.Message, everyone bool)
 	revocable         func(store.Message) bool // whether a message can still be deleted for everyone
+	onEdit            func(store.Message)
+	editable          func(store.Message) bool // whether a message can still be edited
+	onForward         func([]store.Message)
+	forwardable       func(store.Message) bool
 	pickEmoji         func() (string, bool)
 	hasMessage        func(id string) bool
 	onNeedLinkPreview func(store.Message)
@@ -344,6 +348,18 @@ func (v *ChatView) OnReact(fn func(m store.Message, emoji string)) { v.onReact =
 // themself; revocable says which messages offer "Delete for everyone".
 func (v *ChatView) OnDelete(revocable func(store.Message) bool, fn func(m store.Message, everyone bool)) {
 	v.revocable, v.onDelete = revocable, fn
+}
+
+// OnEdit sets fn to run when the user edits message m from its popup; editable says which
+// messages offer "Edit".
+func (v *ChatView) OnEdit(editable func(store.Message) bool, fn func(m store.Message)) {
+	v.editable, v.onEdit = editable, fn
+}
+
+// OnForward sets fn to run when the user forwards messages from a popup: the picked ones that
+// forwardable allows, oldest first, else the one the popup is for.
+func (v *ChatView) OnForward(forwardable func(store.Message) bool, fn func(msgs []store.Message)) {
+	v.forwardable, v.onForward = forwardable, fn
 }
 
 // SetEmojiPicker sets the picker the React menu's "More…" opens; ok is false when nothing was picked.
@@ -1547,18 +1563,54 @@ func (v *ChatView) copyPicked() bool {
 	return text != "" && v.toClipboard(text)
 }
 
+// forwardTargets is what forwarding from m's popup sends: the picked messages that can be
+// forwarded, oldest first, when m is picked, else m alone if it can be; none without OnForward.
+func (v *ChatView) forwardTargets(m store.Message) []store.Message {
+	if v.onForward == nil {
+		return nil
+	}
+	if !v.picked[m.ID] {
+		if v.forwardable(m) {
+			return []store.Message{m}
+		}
+		return nil
+	}
+	var msgs []store.Message
+	for _, p := range v.msgs {
+		if v.picked[p.ID] && v.forwardable(p) {
+			msgs = append(msgs, p)
+		}
+	}
+	return msgs
+}
+
 // quickReactions are the message popup's one-click emoji, as WhatsApp offers them.
 var quickReactions = []string{"👍", "❤️", "😂", "😮", "😢", "🙏"}
 
+// msgActs says which of a message's own actions its popup offers.
+type msgActs struct {
+	revocable bool // "Delete for everyone"
+	editable  bool // "Edit"
+	forward   int  // how many messages "Forward" sends; 0 hides it
+}
+
 // messagePopupModel is the popup of message m, laid out as b: the reaction bar, the message's own
-// actions, those of the links and phone numbers in its text, the deletes (for everyone only when
-// revocable), then who reacted (sender names one).
-func messagePopupModel(m store.Message, b bubble, sender func(jid string) string, revocable bool) *linkPopupModel {
-	pm := &linkPopupModel{items: []popupItem{
-		{action: popupReply, icon: icons.IconReply, label: "Reply"},
-		{action: popupCopy, icon: icons.IconCopy, label: "Copy"},
-		{action: popupSelect, icon: icons.IconCheck, label: "Select"},
-	}}
+// actions (those of acts among them), those of the links and phone numbers in its text, the
+// deletes, then who reacted (sender names one).
+func messagePopupModel(m store.Message, b bubble, sender func(jid string) string, acts msgActs) *linkPopupModel {
+	pm := &linkPopupModel{items: []popupItem{{action: popupReply, icon: icons.IconReply, label: "Reply"}}}
+	switch {
+	case acts.forward == 1:
+		pm.items = append(pm.items, popupItem{action: popupForward, icon: icons.IconForward, label: "Forward"})
+	case acts.forward > 1:
+		pm.items = append(pm.items, popupItem{action: popupForward, icon: icons.IconForward, label: fmt.Sprintf("Forward %d messages", acts.forward)})
+	}
+	if acts.editable {
+		pm.items = append(pm.items, popupItem{action: popupEdit, icon: icons.IconEdit, label: "Edit"})
+	}
+	pm.items = append(pm.items,
+		popupItem{action: popupCopy, icon: icons.IconCopy, label: "Copy"},
+		popupItem{action: popupSelect, icon: icons.IconCheck, label: "Select"})
 	if b.kind != kindSystem && m.Type != "revoked" {
 		pm.bar, pm.own = quickReactions, ownReaction(&m)
 		pm.items = append(pm.items, popupItem{action: popupReact, icon: icons.IconEmoji, label: "React"})
@@ -1580,7 +1632,7 @@ func messagePopupModel(m store.Message, b bubble, sender func(jid string) string
 	if b.kind != kindSystem {
 		pm.items = append(pm.items, popupItem{action: popupDeleteForMe, icon: icons.IconTrash, label: "Delete for me"})
 	}
-	if revocable {
+	if acts.revocable {
 		pm.items = append(pm.items, popupItem{action: popupDeleteForAll, icon: icons.IconTrash, label: "Delete for everyone"})
 	}
 	// shortcut: lists the first reactorsMax only; a dialog of its own would show a big group's all
@@ -1643,8 +1695,13 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 	if !v.picked[m.ID] {
 		v.setPicks(nil)
 	}
-	revocable := v.revocable != nil && v.revocable(m)
-	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender, revocable), pt, nil)
+	fwd := v.forwardTargets(m)
+	acts := msgActs{
+		revocable: v.revocable != nil && v.revocable(m),
+		editable:  v.onEdit != nil && v.editable(m) && len(v.picked) <= 1,
+		forward:   len(fwd),
+	}
+	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender, acts), pt, nil)
 	if !ok {
 		return
 	}
@@ -1674,6 +1731,11 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 		}
 	case popupReactWith:
 		react(it.raw)
+	case popupForward:
+		v.setPicks(nil)
+		v.onForward(fwd)
+	case popupEdit:
+		v.onEdit(m)
 	case popupDeleteForMe, popupDeleteForAll:
 		if v.onDelete != nil {
 			v.onDelete(m, it.action == popupDeleteForAll)
@@ -1924,6 +1986,9 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 	if b.named {
 		errs = append(errs, drawText(c, dpi, v.lay.sender(m.SenderJID), namePt, walk.FontBold, avatarColor(m.SenderJID), at(b.name), leftText))
 	}
+	if b.fwd.Width > 0 {
+		errs = append(errs, drawText(c, dpi, forwardedLabel, namePt, walk.FontItalic, theme.Color(p.TextSecondary), at(b.fwd), leftText))
+	}
 	if b.quotedBox.Width > 0 {
 		q, accent := at(b.quotedBox), theme.Color(p.Accent)
 		line := walk.Rectangle{X: q.X + s(quotePadL), Y: q.Y + s(3), Width: q.Width - s(quotePadL+quotePadR), Height: s(16)}
@@ -2108,7 +2173,7 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 		}
 		errs = append(errs, ms.close())
 	}
-	errs = append(errs, drawText(c, dpi, clock(m.Timestamp), metaPt, 0, secondary, at(b.time), rightText))
+	errs = append(errs, drawText(c, dpi, metaText(*m), metaPt, 0, secondary, at(b.time), rightText))
 	if icon, color, ok := tickFor(p, m.Status); ok && b.ticks.Width > 0 {
 		errs = append(errs, icons.Draw(c, icon, at(b.ticks), theme.Color(color)))
 	}

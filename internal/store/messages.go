@@ -47,6 +47,8 @@ type Message struct {
 	LinkURL, LinkCanonical, LinkTitle, LinkDesc string
 	LinkThumb                                   []byte
 	Reactions                                   []Reaction // current reactions, one per sender
+	Edited                                      bool       // its author changed its text after sending
+	Forwarded                                   bool       // sent on from another chat
 }
 
 // Reaction is one sender's emoji on a message. As an update (SetReactions), an empty Emoji removes
@@ -106,8 +108,8 @@ func (d *DB) insertChunk(msgs []Message) (int64, error) {
 	ins, err := tx.Prepare(`INSERT OR IGNORE INTO messages
 		(account_id, chat_jid, id, sender_jid, timestamp, message_type, body, media_path, status, from_me, media_meta,
 		 wire_chat_jid, wire_sender_jid, expires_at, mentions, quoted_id, quoted_sender, quoted_body, quoted_type,
-		 link_url, link_canonical, link_title, link_desc, link_thumb)
-		VALUES (?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''))`) // COALESCE: a nil []byte binds as NULL
+		 link_url, link_canonical, link_title, link_desc, link_thumb, forwarded)
+		VALUES (?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?)`) // COALESCE: a nil []byte binds as NULL
 	if err != nil {
 		return 0, err
 	}
@@ -116,7 +118,7 @@ func (d *DB) insertChunk(msgs []Message) (int64, error) {
 	// kind since shows it. Its status and media path stay; it is not counted as new.
 	upgrade, err := tx.Prepare(`UPDATE messages SET message_type = ?4, body = ?5, media_meta = COALESCE(?6, x''),
 		expires_at = ?7, mentions = ?8, quoted_id = ?9, quoted_sender = ?10, quoted_body = ?11, quoted_type = ?12,
-		link_url = ?13, link_canonical = ?14, link_title = ?15, link_desc = ?16, link_thumb = COALESCE(?17, x'')
+		link_url = ?13, link_canonical = ?14, link_title = ?15, link_desc = ?16, link_thumb = COALESCE(?17, x''), forwarded = ?18
 		WHERE account_id = ?1 AND chat_jid = ?2 AND id = ?3 AND message_type = 'unsupported'`)
 	if err != nil {
 		return 0, err
@@ -132,7 +134,7 @@ func (d *DB) insertChunk(msgs []Message) (int64, error) {
 	for _, m := range msgs {
 		res, err := ins.Exec(m.AccountID, m.ChatJID, m.ID, m.SenderJID, m.Timestamp, m.Type, m.Body, m.MediaPath, m.Status, m.FromMe, m.MediaMeta,
 			m.WireChatJID, m.WireSenderJID, m.ExpiresAt, m.Mentions, m.QuotedID, m.QuotedSender, m.QuotedBody, m.QuotedType,
-			m.LinkURL, m.LinkCanonical, m.LinkTitle, m.LinkDesc, m.LinkThumb)
+			m.LinkURL, m.LinkCanonical, m.LinkTitle, m.LinkDesc, m.LinkThumb, m.Forwarded)
 		if err != nil {
 			return 0, err
 		}
@@ -144,7 +146,7 @@ func (d *DB) insertChunk(msgs []Message) (int64, error) {
 		if n == 0 && m.Type != "unsupported" {
 			if _, err := upgrade.Exec(m.AccountID, m.ChatJID, m.ID, m.Type, m.Body, m.MediaMeta,
 				m.ExpiresAt, m.Mentions, m.QuotedID, m.QuotedSender, m.QuotedBody, m.QuotedType,
-				m.LinkURL, m.LinkCanonical, m.LinkTitle, m.LinkDesc, m.LinkThumb); err != nil {
+				m.LinkURL, m.LinkCanonical, m.LinkTitle, m.LinkDesc, m.LinkThumb, m.Forwarded); err != nil {
 				return 0, err
 			}
 		}
@@ -234,7 +236,7 @@ func (d *DB) GetMessage(accountID, chatJID, id string) (m Message, ok bool, err 
 
 const messageCols = `id, chat_jid, account_id, sender_jid, timestamp, message_type, body, media_path, status, from_me, media_meta,
 		wire_chat_jid, wire_sender_jid, expires_at, mentions, quoted_id, quoted_sender, quoted_body, quoted_type,
-		link_url, link_canonical, link_title, link_desc, link_thumb,
+		link_url, link_canonical, link_title, link_desc, link_thumb, edited, forwarded,
 		(SELECT group_concat(r.sender_jid || char(31) || r.emoji, char(30)) FROM reactions r
 			WHERE r.account_id = messages.account_id AND r.chat_jid = messages.chat_jid AND r.message_id = messages.id
 			AND r.emoji <> '')`
@@ -246,7 +248,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 		var reactions sql.NullString
 		if err := rows.Scan(&m.ID, &m.ChatJID, &m.AccountID, &m.SenderJID, &m.Timestamp, &m.Type, &m.Body, &m.MediaPath, &m.Status, &m.FromMe, &m.MediaMeta,
 			&m.WireChatJID, &m.WireSenderJID, &m.ExpiresAt, &m.Mentions, &m.QuotedID, &m.QuotedSender, &m.QuotedBody, &m.QuotedType,
-			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &reactions); err != nil {
+			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &m.Edited, &m.Forwarded, &reactions); err != nil {
 			return nil, err
 		}
 		for r := range strings.SplitSeq(reactions.String, rowSep) {
@@ -312,6 +314,7 @@ func (d *DB) MessageSender(accountID, chatJID, id string) (string, error) {
 // no card outlives the text it was made for. It reports whether the row changed.
 func (d *DB) ReviseMessage(accountID, chatJID, id, msgType, body string, link LinkPreview) (bool, error) {
 	res, err := d.sql.Exec(`UPDATE messages SET body = ?4,
+		edited = CASE WHEN ?5 = '' THEN 1 ELSE edited END,
 		message_type = COALESCE(NULLIF(?5, ''), message_type),
 		media_meta = CASE WHEN ?5 = '' THEN media_meta ELSE x'' END,
 		media_path = CASE WHEN ?5 = '' THEN media_path ELSE '' END,

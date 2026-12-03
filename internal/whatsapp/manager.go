@@ -465,6 +465,89 @@ func (m *Manager) deleteStored(id, chat, msgID string) error {
 	return err
 }
 
+// EditWindow is how long after sending WhatsApp still lets a message be edited.
+const EditWindow = 15 * time.Minute
+
+// ErrNotEditable is returned for a message that cannot be edited.
+var ErrNotEditable = errors.New("whatsapp: only your own text messages from the last 15 minutes can be edited")
+
+// Editable reports whether the stored message msg can still be edited at now: the account's own
+// text, sent within EditWindow.
+// shortcut: captions of media are not editable here; add them when someone asks.
+func Editable(msg store.Message, now time.Time) bool {
+	return msg.FromMe && msg.Type == TypeText && now.Sub(time.Unix(msg.Timestamp, 0)) < EditWindow
+}
+
+// Edit replaces the text of the account's own stored message msg for everyone and stores it.
+func (m *Manager) Edit(ctx context.Context, msg store.Message, text string) error {
+	if !Editable(msg, time.Now()) {
+		return ErrNotEditable
+	}
+	cli, err := m.client(msg.AccountID)
+	if err != nil {
+		return err
+	}
+	chat, err := types.ParseJID(msg.ChatJID)
+	if err != nil {
+		return err
+	}
+	// built as whatsmeow's BuildEdit does, which the waClient interface does not offer
+	key := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(true), ID: proto.String(msg.ID)}
+	if _, err := cli.SendMessage(ctx, chat, &waE2E.Message{EditedMessage: &waE2E.FutureProofMessage{Message: &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(), Key: key,
+			EditedMessage: &waE2E.Message{Conversation: proto.String(text)},
+			TimestampMS:   proto.Int64(time.Now().UnixMilli()),
+		},
+	}}}); err != nil {
+		return err
+	}
+	changed, err := m.store.ReviseMessage(msg.AccountID, msg.ChatJID, msg.ID, "", text, store.LinkPreview{})
+	if err == nil && changed {
+		m.emit(RevisedEvent{AccountID: msg.AccountID, ChatJID: msg.ChatJID, ID: msg.ID})
+	}
+	return err
+}
+
+// ErrNotForwardable is returned for a message that cannot be forwarded.
+var ErrNotForwardable = errors.New("whatsapp: this message cannot be forwarded")
+
+// Forwardable reports whether the stored message msg can be forwarded: chat content that is not
+// deleted, its media still described by its stored sub-message.
+func Forwardable(msg store.Message) bool {
+	switch msg.Type {
+	case TypeText:
+		return true
+	case TypeImage, TypeVideo, TypeAudio, TypeDocument, TypeSticker:
+		return len(msg.MediaMeta) > 0
+	}
+	return false
+}
+
+// Forward sends a copy of the stored message msg, marked forwarded, to toChatJID of the same
+// account and stores it as sent. Media goes again from its stored keys, not uploaded anew.
+// shortcut: media WhatsApp has dropped from its servers fails to arrive; re-upload from MediaPath
+// when that shows up.
+func (m *Manager) Forward(ctx context.Context, msg store.Message, toChatJID string) (store.Message, error) {
+	if !Forwardable(msg) {
+		return store.Message{}, ErrNotForwardable
+	}
+	cli, err := m.client(msg.AccountID)
+	if err != nil {
+		return store.Message{}, err
+	}
+	chat, err := types.ParseJID(toChatJID)
+	if err != nil {
+		return store.Message{}, err
+	}
+	fwd := quotedMessage(&msg)
+	if ci := contextOf(fwd); ci != nil {
+		proto.Reset(ci) // the original's quote, mentions and timer stay behind
+		ci.IsForwarded, ci.ForwardingScore = proto.Bool(true), proto.Uint32(1)
+	}
+	return m.send(ctx, cli, msg.AccountID, chat, fwd, msg.MediaPath, "")
+}
+
 // Archive archives (or unarchives) chatJID on all of the account's devices and stores it. lastTS
 // is the chat's newest message time, unix seconds.
 func (m *Manager) Archive(ctx context.Context, accountID, chatJID string, archive bool, lastTS int64) error {

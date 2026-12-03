@@ -227,6 +227,17 @@ func tickFor(p theme.Palette, status string) (icon icons.Icon, color string, ok 
 
 func clock(ts int64) string { return time.Unix(ts, 0).Format("15:04") }
 
+// forwardedLabel heads a forwarded message's bubble.
+const forwardedLabel = "↪ Forwarded"
+
+// metaText is the time at the foot of m's bubble, "Edited 15:04" once its author changed it.
+func metaText(m store.Message) string {
+	if m.Edited {
+		return "Edited " + clock(m.Timestamp)
+	}
+	return clock(m.Timestamp)
+}
+
 // fitBox sizes a w x h image to fit a side x side square, no wider than maxW, keeping its aspect;
 // unknown sizes give the square. The short side stays at least a quarter side (the painter crops).
 func fitBox(w, h, side, maxW int) (int, int) {
@@ -277,6 +288,7 @@ type bubble struct {
 	card         walk.Rectangle // media card
 	time         walk.Rectangle
 	ticks        walk.Rectangle // outgoing only
+	fwd          walk.Rectangle // the "Forwarded" line under the sender's name; zero when not forwarded
 	// a reply's card of the message it answers, above everything but the sender's name
 	quotedBox                   walk.Rectangle
 	quotedSender, quotedSnippet string
@@ -476,7 +488,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 	if muted {
 		style = walk.FontItalic
 	}
-	timeW, _ := ms.measure(clock(m.Timestamp), metaPt, 0, 1<<20)
+	timeW, _ := ms.measure(metaText(*m), metaPt, 0, 1<<20)
 	metaW := timeW
 	if m.FromMe {
 		metaW += s(tickW) + s(3)
@@ -487,6 +499,12 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 	if named {
 		nameW, _ = ms.measure(l.sender(m.SenderJID), namePt, walk.FontBold, maxW-2*padX)
 		b.name = walk.Rectangle{X: padX, Y: y, Height: s(nameH)}
+		y += s(nameH)
+	}
+	fwdW := 0
+	if m.Forwarded {
+		fwdW, _ = ms.measure(forwardedLabel, namePt, walk.FontItalic, maxW-2*padX)
+		b.fwd = walk.Rectangle{X: padX, Y: y, Height: s(nameH)}
 		y += s(nameH)
 	}
 	quoteW := 0
@@ -500,7 +518,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		y += s(quoteH + quoteGap)
 	}
 	if b.kind != kindText {
-		if !named && m.QuotedID == "" {
+		if !named && !m.Forwarded && m.QuotedID == "" {
 			y = s(bubbleInset)
 		}
 		media := walk.Rectangle{X: s(bubbleInset), Y: y}
@@ -557,7 +575,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		}
 		boxW = max(boxW, twWithMeta+2*padX)
 	}
-	boxW = max(boxW, nameW+2*padX, metaW+2*padX)
+	boxW = max(boxW, nameW+2*padX, fwdW+2*padX, metaW+2*padX)
 	if m.QuotedID != "" && b.kind == kindText { // media keeps its width: the card's line is cut short instead
 		boxW = max(boxW, quoteW+2*padX)
 	}
@@ -632,6 +650,9 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 	if named {
 		b.name.Width = min(nameW, boxW-2*padX)
 	}
+	if m.Forwarded {
+		b.fwd.Width = min(fwdW, boxW-2*padX)
+	}
 	right := boxW - padX
 	if m.FromMe {
 		b.ticks = walk.Rectangle{X: right - s(tickW), Y: metaY, Width: s(tickW), Height: s(metaH)}
@@ -657,7 +678,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 	if m.FromMe {
 		b.box.X = l.width - s(bubbleEdge) - boxW
 	}
-	for _, r := range []*walk.Rectangle{&b.name, &b.text, &b.thumb, &b.card, &b.time, &b.ticks, &b.quotedBox,
+	for _, r := range []*walk.Rectangle{&b.name, &b.fwd, &b.text, &b.thumb, &b.card, &b.time, &b.ticks, &b.quotedBox,
 		&b.linkCard, &b.linkThumb, &b.linkTitle, &b.linkDesc, &b.linkDomain, &b.reacts} {
 		if r.Width > 0 {
 			r.X += b.box.X

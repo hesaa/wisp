@@ -320,10 +320,36 @@ func (b *InputBar) SetReply(m store.Message, author string) {
 	b.fit()
 }
 
-// ClearReply drops the pending reply, if any.
+// SetEdit puts the text of the user's own message m in the box to be changed, under an "Edit
+// message" banner: the next send is its new text (TakeEdit); the banner's ×, or Esc, cancels.
+func (b *InputBar) SetEdit(m store.Message) {
+	b.composer.setReply(m, "")
+	b.editing = true
+	b.SetDraft(m.Body)
+	b.banner.SetVisible(true)
+	logErr("edit banner repaint", b.banner.Invalidate())
+	b.fit()
+}
+
+// TakeEdit is the message being edited, no longer pending; ok is false when none is.
+func (b *InputBar) TakeEdit() (m store.Message, ok bool) {
+	if !b.editing || b.reply == nil {
+		return m, false
+	}
+	m = *b.reply
+	b.composer.clearReply()
+	b.banner.SetVisible(false)
+	b.fit()
+	return m, true
+}
+
+// ClearReply drops the pending reply, if any, or cancels the edit, emptying the box.
 func (b *InputBar) ClearReply() {
 	if b.reply == nil {
 		return
+	}
+	if b.editing {
+		b.SetDraft("")
 	}
 	b.composer.clearReply()
 	b.banner.SetVisible(false)
@@ -407,7 +433,7 @@ func (b *InputBar) boxKey(k walk.Key, act bool) bool {
 		if b.reply == nil {
 			return false
 		}
-		if _, typed := outgoingText(b.edit.Text()); typed {
+		if _, typed := outgoingText(b.edit.Text()); typed && !b.editing {
 			return false
 		}
 		if act {
@@ -490,13 +516,17 @@ func (b *InputBar) paintBanner(c *walk.Canvas, _ walk.Rectangle) error {
 	if err := c.FillRectanglePixels(bg, r); err != nil || b.reply == nil {
 		return err
 	}
-	return paintReplyQuote(c, p, dpi, r.Width, *b.reply, b.replyAuthor)
+	heading := "Replying to " + b.replyAuthor
+	if b.editing {
+		heading = "Edit message"
+	}
+	return paintReplyQuote(c, p, dpi, r.Width, *b.reply, heading)
 }
 
-// paintReplyQuote draws the accent bar, the "Replying to author" lines for m and the cross that
+// paintReplyQuote draws the accent bar, the heading ("Replying to author") over m and the cross that
 // drops the reply at the right, w pixels wide from the top left; the reply banner and the
 // attachment preview share it.
-func paintReplyQuote(c *walk.Canvas, p theme.Palette, dpi, w int, m store.Message, author string) error {
+func paintReplyQuote(c *walk.Canvas, p theme.Palette, dpi, w int, m store.Message, heading string) error {
 	s := scaler(dpi)
 	bar, err := brushFor(p.Accent)
 	if err != nil {
@@ -509,7 +539,7 @@ func paintReplyQuote(c *walk.Canvas, p theme.Palette, dpi, w int, m store.Messag
 	second.Y = s(18)
 	return errors.Join(
 		c.FillRectanglePixels(bar, walk.Rectangle{Width: s(3), Height: s(replyBannerH - 6)}),
-		drawText(c, dpi, "Replying to "+author, namePt, walk.FontBold, theme.Color(p.Accent), line, leftText),
+		drawText(c, dpi, heading, namePt, walk.FontBold, theme.Color(p.Accent), line, leftText),
 		drawText(c, dpi, snippet, namePt, 0, theme.Color(p.TextSecondary), second, leftText),
 		drawText(c, dpi, "×", 13, 0, theme.Color(p.TextSecondary), walk.Rectangle{X: w - s(replyCloseW), Width: s(replyCloseW), Height: s(replyBannerH - 6)}, centerText))
 }
@@ -776,7 +806,7 @@ func (b *InputBar) edited() {
 		logErr("send repaint", b.sendBtn.Invalidate())
 	}
 	b.fit()
-	if !b.suppressDraft && b.onDraft != nil {
+	if !b.suppressDraft && !b.editing && b.onDraft != nil { // an edit's text is no draft
 		b.onDraft(b.Text())
 	}
 }
@@ -875,6 +905,7 @@ type composer struct {
 	sending     bool
 	reply       *store.Message // the message the next one replies to; nil for none
 	replyAuthor string         // its sender's display name
+	editing     bool           // reply is the user's own message being edited, not answered
 	picker      mentionPicker
 }
 
@@ -887,12 +918,14 @@ func (c *composer) reset() {
 	c.picker = mentionPicker{}
 }
 
-func (c *composer) setReply(m store.Message, author string) { c.reply, c.replyAuthor = &m, author }
+func (c *composer) setReply(m store.Message, author string) {
+	c.reply, c.replyAuthor, c.editing = &m, author, false
+}
 
-func (c *composer) clearReply() { c.reply, c.replyAuthor = nil, "" }
+func (c *composer) clearReply() { c.reply, c.replyAuthor, c.editing = nil, "", false }
 
 func (c *composer) replyTarget() (store.Message, bool) {
-	if c.reply == nil {
+	if c.reply == nil || c.editing {
 		return store.Message{}, false
 	}
 	return *c.reply, true

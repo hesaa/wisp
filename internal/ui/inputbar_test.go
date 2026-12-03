@@ -273,6 +273,24 @@ func TestInputBarReplyBannerState(t *testing.T) {
 	}
 }
 
+func TestComposerEditIsNoReply(t *testing.T) {
+	c := &composer{box: &fakeBox{}}
+	c.setReply(store.Message{ID: "m1", Body: "teh"}, "")
+	c.editing = true
+	if _, ok := c.replyTarget(); ok {
+		t.Fatal("an edit would go out as a reply")
+	}
+	c.setReply(store.Message{ID: "m2"}, "Alice") // replying ends the edit
+	if m, ok := c.replyTarget(); !ok || m.ID != "m2" || c.editing {
+		t.Fatalf("reply after edit = %+v %v editing=%v", m, ok, c.editing)
+	}
+	c.editing = true
+	c.clearReply()
+	if c.editing || c.reply != nil {
+		t.Fatal("clearReply left the edit")
+	}
+}
+
 var testMembers = []GroupMember{
 	{JID: "111@lid", Name: "Budi Santoso", Phone: "62811"},
 	{JID: "62822@s.whatsapp.net", Name: "Puteri", Push: "putri99", Phone: "62822"},

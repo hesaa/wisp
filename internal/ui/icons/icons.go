@@ -51,6 +51,8 @@ const (
 	IconPaste     // clipboard
 	IconSelectAll // box with a tick
 	IconTrash     // bin with a lid: delete a message
+	IconForward   // curved arrow on: forward a message
+	IconEdit      // pencil: edit a message
 )
 
 const (
@@ -174,6 +176,8 @@ var definitions = map[Icon][]op{
 	IconCut:       {ellipse(4, 14, 6, 6), ellipse(14, 14, 6, 6), poly(9, 14.5, 17, 4), poly(15, 14.5, 7, 4)},
 	IconPaste:     {poly(8, 5, 5, 5, 5, 21, 19, 21, 19, 5, 16, 5), poly(8, 3, 16, 3, 16, 7, 8, 7, 8, 3)},
 	IconSelectAll: {poly(4, 4, 20, 4, 20, 20, 4, 20, 4, 4), poly(8, 12, 11, 15, 16, 9)},
+	IconForward:   {poly(15, 5, 20, 10, 15, 15), poly(20, 10, 11, 10, 7, 11, 4.5, 13.5, 3.5, 17, 3.5, 19)},
+	IconEdit:      {poly(4, 20, 4.5, 16, 15.5, 5, 19, 8.5, 8, 19.5, 4, 20), poly(13, 7.5, 16.5, 11)},
 	IconTrash:     {poly(4, 6.5, 20, 6.5), poly(9.5, 6.5, 9.5, 4, 14.5, 4, 14.5, 6.5), poly(6, 6.5, 7, 20, 17, 20, 18, 6.5), poly(10, 10, 10, 16.5), poly(14, 10, 14, 16.5)},
 }
 
