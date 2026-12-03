@@ -113,6 +113,8 @@ type ChatView struct {
 	onOpenInfo        func()
 	onReply           func(store.Message)
 	onReact           func(m store.Message, emoji string)
+	onDelete          func(m store.Message, everyone bool)
+	revocable         func(store.Message) bool // whether a message can still be deleted for everyone
 	pickEmoji         func() (string, bool)
 	hasMessage        func(id string) bool
 	onNeedLinkPreview func(store.Message)
@@ -337,6 +339,12 @@ func (v *ChatView) OnReply(fn func(store.Message)) { v.onReply = fn }
 
 // OnReact sets what reacting to a message does; emoji "" takes the user's reaction back.
 func (v *ChatView) OnReact(fn func(m store.Message, emoji string)) { v.onReact = fn }
+
+// OnDelete sets fn to run when the user deletes message m from its popup, for everyone or only for
+// themself; revocable says which messages offer "Delete for everyone".
+func (v *ChatView) OnDelete(revocable func(store.Message) bool, fn func(m store.Message, everyone bool)) {
+	v.revocable, v.onDelete = revocable, fn
+}
 
 // SetEmojiPicker sets the picker the React menu's "More…" opens; ok is false when nothing was picked.
 func (v *ChatView) SetEmojiPicker(fn func() (emoji string, ok bool)) { v.pickEmoji = fn }
@@ -598,6 +606,31 @@ func (v *ChatView) SetMediaPath(id, path string) {
 	delete(v.thumbFiles, id)
 	v.stopAnim(id)
 	delete(v.still, id)
+	v.lay.forget(id)
+	v.stale = true
+	logErr("chat layout", v.relayout(false))
+	logErr("chat repaint", v.canvas.Invalidate())
+	v.settle()
+}
+
+// Remove drops message id of accountID's chat chatJID (deleted for me) when that chat is open.
+func (v *ChatView) Remove(accountID, chatJID, id string) {
+	i := v.index(id)
+	if !v.is(accountID, chatJID) || i < 0 {
+		return
+	}
+	if from, to, ok := v.selection(); ok && i >= from.msg && i <= to.msg {
+		v.setSel(textMark{}, textMark{})
+	}
+	v.msgs = slices.Delete(v.msgs, i, i+1)
+	delete(v.picked, id)
+	if v.focus == id {
+		v.focus = ""
+	}
+	v.stopAnim(id)
+	delete(v.thumbFiles, id)
+	delete(v.still, id)
+	v.linkBitmaps.del(id)
 	v.lay.forget(id)
 	v.stale = true
 	logErr("chat layout", v.relayout(false))
@@ -1518,8 +1551,9 @@ func (v *ChatView) copyPicked() bool {
 var quickReactions = []string{"👍", "❤️", "😂", "😮", "😢", "🙏"}
 
 // messagePopupModel is the popup of message m, laid out as b: the reaction bar, the message's own
-// actions, those of the links and phone numbers in its text, then who reacted (sender names one).
-func messagePopupModel(m store.Message, b bubble, sender func(jid string) string) *linkPopupModel {
+// actions, those of the links and phone numbers in its text, the deletes (for everyone only when
+// revocable), then who reacted (sender names one).
+func messagePopupModel(m store.Message, b bubble, sender func(jid string) string, revocable bool) *linkPopupModel {
 	pm := &linkPopupModel{items: []popupItem{
 		{action: popupReply, icon: icons.IconReply, label: "Reply"},
 		{action: popupCopy, icon: icons.IconCopy, label: "Copy"},
@@ -1542,6 +1576,12 @@ func messagePopupModel(m store.Message, b bubble, sender func(jid string) string
 	for _, ph := range phones {
 		pm.items = append(pm.items, popupItem{action: popupPhoneActions, icon: icons.IconChat, label: "Phone actions: " + ph, raw: ph},
 			popupItem{action: popupCopyPhone, icon: icons.IconCopy, label: "Copy " + ph, raw: ph})
+	}
+	if b.kind != kindSystem {
+		pm.items = append(pm.items, popupItem{action: popupDeleteForMe, icon: icons.IconTrash, label: "Delete for me"})
+	}
+	if revocable {
+		pm.items = append(pm.items, popupItem{action: popupDeleteForAll, icon: icons.IconTrash, label: "Delete for everyone"})
 	}
 	// shortcut: lists the first reactorsMax only; a dialog of its own would show a big group's all
 	const reactorsMax = 12
@@ -1603,7 +1643,8 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 	if !v.picked[m.ID] {
 		v.setPicks(nil)
 	}
-	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender), pt, nil)
+	revocable := v.revocable != nil && v.revocable(m)
+	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender, revocable), pt, nil)
 	if !ok {
 		return
 	}
@@ -1633,6 +1674,10 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 		}
 	case popupReactWith:
 		react(it.raw)
+	case popupDeleteForMe, popupDeleteForAll:
+		if v.onDelete != nil {
+			v.onDelete(m, it.action == popupDeleteForAll)
+		}
 	case popupPhoneActions:
 		v.showSpanPopup(spanTarget{kind: linkify.SpanPhone, raw: it.raw}, pt)
 	default:

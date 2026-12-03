@@ -746,3 +746,33 @@ func TestSetArchivedSurvivesNewMessages(t *testing.T) {
 		t.Fatal("c1 still archived after unarchiving")
 	}
 }
+
+func TestDeleteMessageDropsItsReactions(t *testing.T) {
+	db := openTest(t)
+	for _, id := range []string{"m1", "m2"} {
+		if _, err := db.InsertMessage(Message{ID: id, ChatJID: "c1", AccountID: acct, SenderJID: "s@s.whatsapp.net",
+			Timestamp: 1000, Type: "text", Body: id, Status: StatusReceived}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.SetReactions(acct, []Reaction{{ChatJID: "c1", MessageID: "m1", SenderJID: "s@s.whatsapp.net", Emoji: "👍", TS: 1},
+		{ChatJID: "c1", MessageID: "m2", SenderJID: "s@s.whatsapp.net", Emoji: "😂", TS: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.DeleteMessage(acct, "c1", "m1"); err != nil || !ok {
+		t.Fatalf("delete: %v %v", ok, err)
+	}
+	if ok, err := db.DeleteMessage(acct, "c1", "m1"); err != nil || ok {
+		t.Fatalf("second delete: %v %v, want false", ok, err)
+	}
+	if _, ok, _ := db.GetMessage(acct, "c1", "m1"); ok {
+		t.Error("m1 still stored")
+	}
+	var n int
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM reactions WHERE message_id = 'm1'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("m1 reactions left: %d %v", n, err)
+	}
+	if m2, ok, _ := db.GetMessage(acct, "c1", "m2"); !ok || len(m2.Reactions) != 1 {
+		t.Errorf("m2 changed: %+v %v", m2, ok)
+	}
+}

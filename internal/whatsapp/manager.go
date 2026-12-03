@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -76,6 +77,8 @@ type (
 	PushNameEvent struct{ AccountID string }
 	// RevisedEvent: stored message ID in ChatJID was edited or deleted for everyone; reload it.
 	RevisedEvent struct{ AccountID, ChatJID, ID string }
+	// DeletedEvent: stored message ID in ChatJID was deleted for me, here or on another device; drop it.
+	DeletedEvent struct{ AccountID, ChatJID, ID string }
 	// ReactionEvent: someone's reaction to message ID in ChatJID changed; reload it (it may not be stored).
 	ReactionEvent struct{ AccountID, ChatJID, ID string }
 	// HistorySyncEvent: a history-sync blob was stored; reload the account's chat list.
@@ -147,6 +150,7 @@ type msgStore interface {
 	UpsertPeople(accountID string, people []store.Person) error
 	SetAvatar(accountID, jid, avatarID string, ts int64) error
 	DeleteUnsupported(accountID, chatJID, id string) error
+	DeleteMessage(accountID, chatJID, id string) (bool, error)
 	UnsupportedTimelines(accountID string) ([]store.Message, error)
 	GetSetting(accountID, key string) (string, bool, error)
 	SetSetting(accountID, key, value string) error
@@ -383,6 +387,82 @@ func (m *Manager) React(ctx context.Context, msg store.Message, emoji string) er
 	}
 	return m.setReactions(msg.AccountID, store.Reaction{ChatJID: msg.ChatJID, MessageID: msg.ID,
 		SenderJID: ownJID(msg.AccountID), Emoji: emoji, TS: ts})
+}
+
+// RevokeWindow is how long after sending WhatsApp still lets a message be deleted for everyone.
+const RevokeWindow = 60 * time.Hour
+
+// ErrNotRevocable is returned for a message that cannot be deleted for everyone.
+var ErrNotRevocable = errors.New("whatsapp: only your own messages from the last 60 hours can be deleted for everyone")
+
+// Revocable reports whether the stored message msg can still be deleted for everyone at now: the
+// account's own, not already deleted, sent within RevokeWindow.
+func Revocable(msg store.Message, now time.Time) bool {
+	return msg.FromMe && msg.Type != TypeRevoked && msg.Type != "system" && now.Sub(time.Unix(msg.Timestamp, 0)) < RevokeWindow
+}
+
+// Revoke deletes the account's own stored message msg for everyone and stores it as deleted.
+func (m *Manager) Revoke(ctx context.Context, msg store.Message) error {
+	if !Revocable(msg, time.Now()) {
+		return ErrNotRevocable
+	}
+	cli, err := m.client(msg.AccountID)
+	if err != nil {
+		return err
+	}
+	chat, err := types.ParseJID(msg.ChatJID)
+	if err != nil {
+		return err
+	}
+	key := &waCommon.MessageKey{RemoteJID: proto.String(chat.String()), FromMe: proto.Bool(true), ID: proto.String(msg.ID)}
+	if _, err := cli.SendMessage(ctx, chat, &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type: waE2E.ProtocolMessage_REVOKE.Enum(), Key: key,
+	}}); err != nil {
+		return err
+	}
+	changed, err := m.store.ReviseMessage(msg.AccountID, msg.ChatJID, msg.ID, TypeRevoked, revokedBody, store.LinkPreview{})
+	if err == nil && changed {
+		m.emit(RevisedEvent{AccountID: msg.AccountID, ChatJID: msg.ChatJID, ID: msg.ID})
+	}
+	return err
+}
+
+// DeleteForMe deletes the stored message msg from the account's devices only (the others in the
+// chat keep it) and removes it from the store.
+func (m *Manager) DeleteForMe(ctx context.Context, msg store.Message) error {
+	cli, err := m.client(msg.AccountID)
+	if err != nil {
+		return err
+	}
+	chat, err := types.ParseJID(msg.ChatJID)
+	if err != nil {
+		return err
+	}
+	fromMe, sender := "0", "0" // the index whatsmeow parses back into events.DeleteForMe
+	if msg.FromMe {
+		fromMe = "1"
+	} else if chat.Server == types.GroupServer {
+		sender = cmp.Or(msg.WireSenderJID, msg.SenderJID)
+	}
+	if err := cli.SendAppState(ctx, appstate.PatchInfo{Type: appstate.WAPatchRegularHigh, Mutations: []appstate.MutationInfo{{
+		Index:   []string{appstate.IndexDeleteMessageForMe, chat.String(), msg.ID, fromMe, sender},
+		Version: 3,
+		Value: &waSyncAction.SyncActionValue{DeleteMessageForMeAction: &waSyncAction.DeleteMessageForMeAction{
+			DeleteMedia: proto.Bool(false), MessageTimestamp: proto.Int64(msg.Timestamp),
+		}},
+	}}}); err != nil {
+		return err
+	}
+	return m.deleteStored(msg.AccountID, msg.ChatJID, msg.ID)
+}
+
+// deleteStored removes message msgID of chat from account id's store and tells the UI.
+func (m *Manager) deleteStored(id, chat, msgID string) error {
+	deleted, err := m.store.DeleteMessage(id, chat, msgID)
+	if err == nil && deleted {
+		m.emit(DeletedEvent{AccountID: id, ChatJID: chat, ID: msgID})
+	}
+	return err
 }
 
 // Archive archives (or unarchives) chatJID on all of the account's devices and stores it. lastTS

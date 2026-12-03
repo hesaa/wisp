@@ -70,6 +70,7 @@ type fakeClient struct {
 	isOnWAResp  map[string]types.IsOnWhatsAppResponse
 	isOnWAErr   error
 	isOnWACalls [][]string
+	patches     []appstate.PatchInfo // one per SendAppState call
 }
 
 func (f *fakeClient) GetGroupInfo(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
@@ -116,7 +117,10 @@ func (f *fakeClient) GetUserInfo(_ context.Context, jids []types.JID) (map[types
 	return out, nil
 }
 
-func (f *fakeClient) SendAppState(context.Context, appstate.PatchInfo) error { return nil }
+func (f *fakeClient) SendAppState(_ context.Context, p appstate.PatchInfo) error {
+	f.patches = append(f.patches, p)
+	return nil
+}
 
 func (f *fakeClient) FetchAppState(context.Context, appstate.WAPatchName, bool, bool) error {
 	return nil

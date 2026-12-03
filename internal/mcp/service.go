@@ -1,5 +1,5 @@
 // Package mcp implements Wisp's built-in MCP tool service for searching contacts/chats,
-// reading message history, and sending text or media messages with explicit confirmation.
+// reading message history, and sending or deleting messages with explicit confirmation.
 package mcp
 
 import (
@@ -52,6 +52,8 @@ type Sender interface {
 	SendText(ctx context.Context, accountID, chatJID, text string, reply *store.Message, mentions []string) (store.Message, error)
 	SendMedia(ctx context.Context, accountID, chatJID, path, caption string, reply *store.Message) (store.Message, error)
 	DownloadMedia(ctx context.Context, msg store.Message) (string, error)
+	Revoke(ctx context.Context, msg store.Message) error
+	DeleteForMe(ctx context.Context, msg store.Message) error
 }
 
 var (
@@ -88,6 +90,8 @@ type pendingSend struct {
 	MediaPath string
 	Caption   string
 	Reply     *store.Message // quoted message; nil: not a reply
+	Delete    *store.Message // a prepared delete of this message instead of a send
+	Everyone  bool           // Delete is for everyone, not only the user's own devices
 	ExpiresAt time.Time
 }
 
@@ -222,15 +226,42 @@ func (s *Service) Tools() []ToolDef {
 			},
 		},
 		{
+			Name:        "prepare_delete",
+			Description: "Stage deleting a message (id from get_chat_history) without deleting it. mode \"me\" removes it from the user's own devices only; mode \"everyone\" replaces it with \"This message was deleted\" for the whole chat, and works only for the user's own messages sent in the last 60 hours. Returns a short-lived confirm_token for confirm_send.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"chat_jid", "message_id", "mode"},
+				"properties": map[string]any{
+					"chat_jid": map[string]any{
+						"type":        "string",
+						"description": "Chat or group JID holding the message.",
+					},
+					"message_id": map[string]any{
+						"type":        "string",
+						"description": "ID of the message to delete (the id field from get_chat_history).",
+					},
+					"mode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"me", "everyone"},
+						"description": "\"me\": delete for me only; \"everyone\": delete for everyone.",
+					},
+					"account": map[string]any{
+						"type":        "string",
+						"description": "Optional WhatsApp account ID. Required if multiple accounts share the chat.",
+					},
+				},
+			},
+		},
+		{
 			Name:        "confirm_send",
-			Description: "Execute a previously prepared send using its single-use confirm_token after explicit user confirmation.",
+			Description: "Execute a previously prepared send or delete (prepare_send / prepare_delete) using its single-use confirm_token after explicit user confirmation.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"confirm_token"},
 				"properties": map[string]any{
 					"confirm_token": map[string]any{
 						"type":        "string",
-						"description": "Single-use confirmation token returned by prepare_send.",
+						"description": "Single-use confirmation token returned by prepare_send or prepare_delete.",
 					},
 				},
 			},
@@ -251,6 +282,8 @@ func (s *Service) CallTool(ctx context.Context, name string, args json.RawMessag
 		return s.callViewImage(ctx, args), nil
 	case "prepare_send":
 		return s.callPrepareSend(args), nil
+	case "prepare_delete":
+		return s.callPrepareDelete(args), nil
 	case "confirm_send":
 		return s.callConfirmSend(ctx, args), nil
 	default:
@@ -556,14 +589,7 @@ func (s *Service) callPrepareSend(raw json.RawMessage) ToolResult {
 		ExpiresAt: expiresAt,
 	}
 
-	s.mu.Lock()
-	for k, v := range s.pending {
-		if now.After(v.ExpiresAt) {
-			delete(s.pending, k)
-		}
-	}
-	s.pending[token] = pending
-	s.mu.Unlock()
+	s.stage(token, pending)
 
 	resp := map[string]any{
 		"status":        "needs_confirmation",
@@ -590,6 +616,72 @@ func (s *Service) callPrepareSend(raw json.RawMessage) ToolResult {
 	return jsonResult(resp)
 }
 
+// stage keeps a prepared send or delete under token until confirmed, dropping expired ones.
+func (s *Service) stage(token string, p pendingSend) {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.pending {
+		if now.After(v.ExpiresAt) {
+			delete(s.pending, k)
+		}
+	}
+	s.pending[token] = p
+}
+
+func (s *Service) callPrepareDelete(raw json.RawMessage) ToolResult {
+	var args struct {
+		ChatJID   string `json:"chat_jid"`
+		MessageID string `json:"message_id"`
+		Mode      string `json:"mode"`
+		Account   string `json:"account"`
+	}
+	if err := unmarshalArgs(raw, &args); err != nil {
+		return errResult("invalid arguments: " + err.Error())
+	}
+	chatJID, id := strings.TrimSpace(args.ChatJID), strings.TrimSpace(args.MessageID)
+	if chatJID == "" || id == "" {
+		return errResult("chat_jid and message_id are required")
+	}
+	mode := strings.TrimSpace(args.Mode)
+	if mode != "me" && mode != "everyone" {
+		return errResult(`mode must be "me" or "everyone"`)
+	}
+	account, err := s.resolveAccountForChat(args.Account, chatJID)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	m, ok, err := s.st.GetMessage(account, chatJID, id)
+	if err != nil {
+		return errResult(fmt.Sprintf("load message: %v", err))
+	}
+	if !ok {
+		return errResult(fmt.Sprintf("message %q not found in chat %s (account %s); use a message id from get_chat_history for this chat", id, chatJID, account))
+	}
+	if mode == "everyone" && !whatsapp.Revocable(m, s.now()) {
+		return errResult(`this message cannot be deleted for everyone: only the user's own messages sent in the last 60 hours can; mode "me" still works`)
+	}
+	preview, err := s.quotePreview(account, m)
+	if err != nil {
+		return errResult(err.Error())
+	}
+	token, err := randomHexToken(16)
+	if err != nil {
+		return errResult(fmt.Sprintf("generate confirmation token: %v", err))
+	}
+	expiresAt := s.now().Add(confirmTTL)
+	s.stage(token, pendingSend{Account: account, ChatJID: chatJID, Delete: &m, Everyone: mode == "everyone", ExpiresAt: expiresAt})
+	return jsonResult(map[string]any{
+		"status":        "needs_confirmation",
+		"confirm_token": token,
+		"expires_at":    expiresAt.UTC().Format(time.RFC3339),
+		"account":       account,
+		"chat_jid":      chatJID,
+		"mode":          mode,
+		"message":       preview,
+	})
+}
+
 func (s *Service) callConfirmSend(ctx context.Context, raw json.RawMessage) ToolResult {
 	var args struct {
 		ConfirmToken string `json:"confirm_token"`
@@ -614,6 +706,23 @@ func (s *Service) callConfirmSend(ctx context.Context, raw json.RawMessage) Tool
 	}
 	if s.now().After(pending.ExpiresAt) {
 		return errResult("confirmation token has expired; call prepare_send again")
+	}
+
+	if d := pending.Delete; d != nil {
+		mode, del := "me", s.wa.DeleteForMe
+		if pending.Everyone {
+			mode, del = "everyone", s.wa.Revoke
+		}
+		if err := del(ctx, *d); err != nil {
+			return errResult(fmt.Sprintf("delete failed: %v", err))
+		}
+		return jsonResult(map[string]any{
+			"status":     "deleted",
+			"mode":       mode,
+			"account":    pending.Account,
+			"chat_jid":   pending.ChatJID,
+			"message_id": d.ID,
+		})
 	}
 
 	var (

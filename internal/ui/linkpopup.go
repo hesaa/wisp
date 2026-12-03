@@ -46,6 +46,8 @@ const (
 	popupSelectAll
 	popupOpenApp // the tray icon's menu
 	popupExit
+	popupDeleteForMe // the message popup's deletes
+	popupDeleteForAll
 )
 
 type popupItem struct {
