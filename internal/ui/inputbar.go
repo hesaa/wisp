@@ -325,7 +325,7 @@ func (b *InputBar) SetReply(m store.Message, author string) {
 func (b *InputBar) SetEdit(m store.Message) {
 	b.composer.setReply(m, "")
 	b.editing = true
-	b.SetDraft(m.Body)
+	b.SetDraft(crlf(m.Body)) // the box breaks lines only at CR LF; a body sent from a phone has bare LF
 	b.banner.SetVisible(true)
 	logErr("edit banner repaint", b.banner.Invalidate())
 	b.fit()
