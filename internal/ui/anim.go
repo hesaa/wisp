@@ -153,9 +153,16 @@ func (v *ChatView) repaintThumb(id string) {
 	if i < 0 || len(v.lay.tops) != len(v.msgs) {
 		return
 	}
-	t := v.lay.cache[id].thumb
-	y := int32(v.screenY(i) + t.Y)
-	win.InvalidateRect(v.canvas.Handle(), &win.RECT{Left: int32(t.X), Top: y, Right: int32(t.X + t.Width), Bottom: y + int32(t.Height)}, false)
+	v.repaintBox(i, v.lay.cache[id].thumb)
+}
+
+// repaintBox repaints r, a part of message i's bubble.
+func (v *ChatView) repaintBox(i int, r walk.Rectangle) {
+	if r.Width <= 0 || r.Height <= 0 {
+		return
+	}
+	y := int32(v.screenY(i) + r.Y)
+	win.InvalidateRect(v.canvas.Handle(), &win.RECT{Left: int32(r.X), Top: y, Right: int32(r.X + r.Width), Bottom: y + int32(r.Height)}, false)
 }
 
 // blitFrame draws a w x h frame of top-down BGRX pixels to fill r on hdc, cropped at its middle to

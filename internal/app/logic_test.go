@@ -187,16 +187,22 @@ func TestTotalUnreadCountsListedAccountsOnly(t *testing.T) {
 func TestInflightDedupesPerAccountChatAndMessage(t *testing.T) {
 	f := inflight{}
 	k := mediaKey{acctA, alice, "m1"}
-	if !f.start(k) || f.start(k) {
+	nop := func() {}
+	if !f.start(k, nop) || f.start(k, nop) {
 		t.Fatal("a second request for a running download was not refused")
 	}
 	// the same message ID in another account (a group both numbers are in) or chat is its own download
-	if !f.start(mediaKey{acctB, alice, "m1"}) || !f.start(mediaKey{acctA, "status@broadcast", "m1"}) {
+	if !f.start(mediaKey{acctB, alice, "m1"}, nop) || !f.start(mediaKey{acctA, "status@broadcast", "m1"}, nop) {
 		t.Fatal("downloads of other accounts or chats were refused")
 	}
 	f.done(k)
-	if !f.start(k) {
+	cancelled := false
+	if !f.start(k, func() { cancelled = true }) {
 		t.Fatal("a finished download cannot be requested again")
+	}
+	f.stop(mediaKey{acctB, "nobody", "m1"}) // not running: nothing happens
+	if f.stop(k); !cancelled {
+		t.Fatal("stop did not cancel the running download")
 	}
 }
 

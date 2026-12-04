@@ -2,6 +2,7 @@ package ui
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"image"
 	"io"
@@ -160,7 +161,9 @@ type MediaView struct {
 	failure   string
 	bmp       *walk.Bitmap
 	frame     []byte        // an animated sticker's frame on show (BGRX, size), over bmp; nil when still
-	animStop  chan struct{} // closed to end the sticker's animation
+	animStop  chan struct{} // closed to end the sticker's animation, or the download's spinner
+	spin      float32       // the download spinner's angle, in degrees
+	progress  int           // how far the download has come in percent; -1 until known
 	size      walk.Size     // the picture's pixels
 	gen       int           // per picture shown: a decode finished for another is dropped
 	zoom      float64
@@ -171,6 +174,7 @@ type MediaView struct {
 
 	onClose     func()
 	onNeedMedia func(store.Message)
+	onCancel    func(store.Message)
 	onOpenWith  func(path string)
 }
 
@@ -327,6 +331,9 @@ func (v *MediaView) OnClose(fn func()) { v.onClose = fn }
 // SetDownloadError.
 func (v *MediaView) OnNeedMedia(fn func(store.Message)) { v.onNeedMedia = fn }
 
+// OnCancelMedia sets what stops a running download: the Cancel button under "Downloading…" calls it.
+func (v *MediaView) OnCancelMedia(fn func(store.Message)) { v.onCancel = fn }
+
 // OnOpenWith sets what Open with… does with the shown file (the default program).
 func (v *MediaView) OnOpenWith(fn func(path string)) { v.onOpenWith = fn }
 
@@ -368,6 +375,24 @@ func (v *MediaView) drop() {
 	v.stopVideo()
 }
 
+// spinStep turns the download spinner of picture gen while it downloads, and stops it after.
+func (v *MediaView) spinStep(gen int) {
+	if gen != v.gen {
+		return // a tick queued before the picture changed; drop closed its timer
+	}
+	if v.state != mediaDownloading {
+		if v.animStop != nil {
+			close(v.animStop)
+			v.animStop = nil
+		}
+		return
+	}
+	if v.progress < 0 { // known, the ring shows it instead
+		v.spin = float32(math.Mod(float64(v.spin+spinDeg), 360))
+		logErr("media repaint", v.canvas.Invalidate())
+	}
+}
+
 // stopVideo stops the timer and shuts the player down, if one runs.
 func (v *MediaView) stopVideo() {
 	if v.stop != nil {
@@ -405,7 +430,18 @@ func (v *MediaView) SetMediaPath(id, path string) {
 func (v *MediaView) SetDownloadError(id string, err error) {
 	if m, ok := v.current(); ok && m.ID == id && v.state == mediaDownloading {
 		v.state, v.failure = mediaFailed, "Download failed: "+err.Error()
+		if errors.Is(err, context.Canceled) {
+			v.failure = "Download cancelled"
+		}
 		v.update()
+	}
+}
+
+// SetDownloadProgress shows how far (0-100) message id's download has come, if it is the one shown.
+func (v *MediaView) SetDownloadProgress(id string, pct int) {
+	if m, ok := v.current(); ok && m.ID == id && v.state == mediaDownloading {
+		v.progress = pct
+		logErr("media repaint", v.canvas.Invalidate())
 	}
 }
 
@@ -437,7 +473,9 @@ func (v *MediaView) show(i int) {
 	case !ok:
 		return
 	case needsDownload(m):
-		v.state = mediaDownloading
+		v.state, v.progress = mediaDownloading, -1
+		gen := v.gen
+		v.animStop = every(spinTick, func() { v.canvas.Synchronize(func() { v.spinStep(gen) }) })
 		if v.onNeedMedia != nil {
 			v.onNeedMedia(m)
 		}
@@ -695,6 +733,9 @@ func (v *MediaView) seekTo(x int) {
 func (v *MediaView) stateText() string {
 	switch v.state {
 	case mediaDownloading:
+		if v.progress >= 0 {
+			return "Downloading… " + strconv.Itoa(v.progress) + "%"
+		}
 		return "Downloading…"
 	case mediaFailed:
 		return v.failure
@@ -765,10 +806,13 @@ func (v *MediaView) key(k walk.Key) bool {
 	return true
 }
 
-// act is Enter on the picture: Retry after a failed download.
+// act is Enter on the picture: Cancel while downloading, Retry after a failed download.
 func (v *MediaView) act() {
-	if v.state == mediaFailed {
+	switch m, ok := v.current(); {
+	case v.state == mediaFailed:
 		v.show(v.i)
+	case v.state == mediaDownloading && ok && v.onCancel != nil:
+		v.onCancel(m)
 	}
 }
 
@@ -783,7 +827,7 @@ func (v *MediaView) mouseDown(x, y int, b walk.MouseButton) {
 	}
 	focusOn(v.canvas)
 	switch v.state {
-	case mediaFailed:
+	case mediaFailed, mediaDownloading:
 		if in(v.retryRect(), x, y) {
 			v.act()
 		}
@@ -836,14 +880,20 @@ func (v *MediaView) saveAs() {
 	if !ok || needsDownload(m) {
 		return
 	}
-	src := m.MediaPath
+	name := "Wisp " + time.Unix(m.Timestamp, 0).Format("2006-01-02 15.04.05") + filepath.Ext(m.MediaPath)
+	saveCopyAs(v.Form(), v.pal, m.MediaPath, name, func() bool { return v.list == nil })
+}
+
+// saveCopyAs asks over owner where to save a copy of the downloaded file src, offering name, and
+// copies it there, marked as from the Internet like src, unless gone says the asker went meanwhile.
+func saveCopyAs(owner walk.Form, pal theme.Palette, src, name string, gone func() bool) {
 	ext := filepath.Ext(src)
-	dlg := walk.FileDialog{Title: "Save as", Flags: win.OFN_OVERWRITEPROMPT, FilePath: "Wisp " + time.Unix(m.Timestamp, 0).Format("2006-01-02 15.04.05") + ext}
+	dlg := walk.FileDialog{Title: "Save as", Flags: win.OFN_OVERWRITEPROMPT, FilePath: name}
 	if ext != "" {
 		dlg.Filter, dlg.FilterIndex = saveFilter(ext), 1
 	}
-	ok, err := dlg.ShowSave(v.Form())
-	if err != nil || !ok || v.list == nil {
+	ok, err := dlg.ShowSave(owner)
+	if err != nil || !ok || gone() {
 		logErr("save as", err)
 		return // cancelled or closed by the lock
 	}
@@ -851,7 +901,7 @@ func (v *MediaView) saveAs() {
 	if ext != "" && dlg.FilterIndex == 1 && filepath.Ext(dlg.FilePath) == "" {
 		dlg.FilePath += ext
 		if _, err := os.Stat(dlg.FilePath); err == nil {
-			ok, err := Confirm(v.Form(), v.pal, "Replace file?", filepath.Base(dlg.FilePath)+" already exists.", "Replace")
+			ok, err := Confirm(owner, pal, "Replace file?", filepath.Base(dlg.FilePath)+" already exists.", "Replace")
 			if logErr("save as", err); !ok {
 				return
 			}
@@ -862,8 +912,10 @@ func (v *MediaView) saveAs() {
 	}
 	if err := copyFile(src, dlg.FilePath); err != nil {
 		logErr("save as", err)
-		logErr("save as", Alert(v.Form(), v.pal, "File not saved", err.Error()))
+		logErr("save as", Alert(owner, pal, "File not saved", err.Error()))
+		return
 	}
+	logErr("save as mark", media.MarkFromInternet(dlg.FilePath))
 }
 
 // saveFilter is Save as's type list for a file ending ext (".jpg"): that type, then all files.
@@ -924,10 +976,23 @@ func (v *MediaView) paint(c *walk.Canvas, _ walk.Rectangle) error {
 	default:
 		msg := walk.Rectangle{X: s(16), Y: b.Height/2 - s(20), Width: b.Width - s(32), Height: s(28)}
 		errs = append(errs, drawText(c, dpi, v.stateText(), 11, 0, v.color(toneText), msg, centerText))
+		if v.state == mediaDownloading {
+			ring := square(b.Width/2, msg.Y-s(26), s(36))
+			if v.progress >= 0 {
+				errs = append(errs, icons.Progress(c, ring, v.color(toneText), float32(v.progress)/100))
+			} else {
+				errs = append(errs, icons.Spinner(c, ring, v.color(toneText), v.spin))
+			}
+		}
 		if v.state == mediaFailed {
 			r := v.retryRect()
 			errs = append(errs, icons.Fill(c, r, theme.Color(p.Accent)),
 				drawText(c, dpi, "Retry", 10, walk.FontBold, walk.RGB(255, 255, 255), r, centerText))
+		}
+		if v.state == mediaDownloading && v.onCancel != nil {
+			r := v.retryRect()
+			errs = append(errs, icons.Fill(c, r, v.color(toneSecondary)), icons.Fill(c, inset(r, s(1)), theme.Color(p.ChatBg)),
+				drawText(c, dpi, "Cancel", 10, walk.FontBold, v.color(toneText), r, centerText))
 		}
 	}
 	if focusCues(cw) {

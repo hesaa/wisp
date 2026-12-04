@@ -8,7 +8,7 @@ import (
 
 var allIcons = []Icon{IconChat, IconStatus, IconSettings, IconSearch, IconAttach, IconEmoji, IconSend, IconDoubleCheck,
 	IconAdd, IconNewChat, IconCheck, IconDocument, IconDownload, IconVideo, IconAudio, IconGIF,
-	IconPlay, IconPause, IconChevronLeft, IconChevronRight, IconClose, IconCopy, IconExternal, IconChevronDown, IconReply, IconArchive, IconTrash, IconForward, IconEdit}
+	IconPlay, IconPause, IconChevronLeft, IconChevronRight, IconClose, IconCopy, IconExternal, IconChevronDown, IconReply, IconArchive, IconTrash, IconForward, IconEdit, IconFolder}
 
 func TestFillCapsule(t *testing.T) {
 	bmp, err := walk.NewBitmapForDPI(walk.Size{Width: 40, Height: 20}, 96)
@@ -149,4 +149,64 @@ func TestFillARGBAndFillRoundedARGB(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Dispose()
+}
+
+func TestSpinnerArcTurns(t *testing.T) {
+	// The arc, in red over a black page, sits where start puts it: at 3 o'clock for 0°, 9 o'clock for 180°.
+	arcAt := func(start float32) (right, left bool) {
+		bmp, err := walk.NewBitmapForDPI(walk.Size{Width: 48, Height: 48}, 96)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bmp.Dispose()
+		c, err := walk.NewCanvasFromImage(bmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = Spinner(c, walk.Rectangle{Width: 48, Height: 48}, walk.RGB(255, 0, 0), start)
+		c.Dispose()
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := bmp.ToImage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		red := func(x, y int) bool { p := img.RGBAAt(x, y); return p.R > 200 && p.G < 60 }
+		return red(40, 26) || red(40, 25), red(8, 22) || red(8, 23)
+	}
+	if r, l := arcAt(0); !r || l {
+		t.Errorf("start 0: arc right=%v left=%v, want right only", r, l)
+	}
+	if r, l := arcAt(180); r || !l {
+		t.Errorf("start 180: arc right=%v left=%v, want left only", r, l)
+	}
+}
+
+func TestProgressRingFillsClockwiseFromTop(t *testing.T) {
+	bmp, err := walk.NewBitmapForDPI(walk.Size{Width: 48, Height: 48}, 96)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bmp.Dispose()
+	c, err := walk.NewCanvasFromImage(bmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Progress(c, walk.Rectangle{Width: 48, Height: 48}, walk.RGB(255, 0, 0), 0.3) // 12 to about 4 o'clock
+	c.Dispose()
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := bmp.ToImage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	red := func(x, y int) bool { p := img.RGBAAt(x, y); return p.R > 200 && p.G < 60 }
+	if !(red(40, 24) || red(40, 23)) {
+		t.Error("30%: 3 o'clock not filled")
+	}
+	if red(8, 24) || red(8, 23) {
+		t.Error("30%: 9 o'clock filled")
+	}
 }

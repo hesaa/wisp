@@ -98,3 +98,22 @@ func TestSaveFilter(t *testing.T) {
 		t.Errorf("%q", got)
 	}
 }
+
+func TestDownloadOfAveragesRunningDownloads(t *testing.T) {
+	msgs := []store.Message{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	for _, c := range []struct {
+		dl      map[string]int
+		pct     int
+		running bool
+	}{
+		{map[string]int{}, 0, false},
+		{map[string]int{"x": 50}, 0, false},          // another message's download
+		{map[string]int{"a": -1, "b": -1}, -1, true}, // none started: the spinner
+		{map[string]int{"a": 80, "b": -1}, 40, true}, // one not started counts as 0
+		{map[string]int{"a": 30, "c": 90}, 60, true},
+	} {
+		if pct, ok := downloadOf(msgs, c.dl); pct != c.pct || ok != c.running {
+			t.Errorf("downloadOf(%v) = %d, %v; want %d, %v", c.dl, pct, ok, c.pct, c.running)
+		}
+	}
+}

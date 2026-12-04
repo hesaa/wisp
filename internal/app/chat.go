@@ -305,18 +305,36 @@ func (a *App) sendReceipts(acct string, msgs []store.Message) {
 // message, and hands the file to whichever of them still shows it.
 func (a *App) needMedia(m store.Message) {
 	k := mediaKey{m.AccountID, m.ChatJID, m.ID}
-	if !a.inflight.start(k) {
+	ctx, cancel := context.WithTimeout(context.Background(), mediaTimeout)
+	if !a.inflight.start(k, cancel) {
+		cancel()
 		return
 	}
+	if a.v.loaded && a.v.open == (chatRef{m.AccountID, m.ChatJID}) {
+		a.chat.SetDownloading(m.ID, true)
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), mediaTimeout)
-		path, err := a.mgr.DownloadMedia(ctx, m)
+		path, err := a.mgr.DownloadMediaProgress(ctx, m, func(pct int) {
+			a.mw.Synchronize(func() {
+				if a.v.loaded && a.v.open == (chatRef{m.AccountID, m.ChatJID}) {
+					a.chat.SetDownloadProgress(m.ID, pct)
+					if a.viewing {
+						a.media.SetDownloadProgress(m.ID, pct)
+					}
+				}
+			})
+		})
 		cancel()
 		a.mw.Synchronize(func() {
 			a.inflight.done(k)
 			shown := a.v.loaded && a.v.open == (chatRef{m.AccountID, m.ChatJID}) // IDs repeat across accounts
 			if err != nil {
-				logErr("download "+m.ID, err)
+				if !errors.Is(err, context.Canceled) {
+					logErr("download "+m.ID, err)
+				}
+				if shown {
+					a.chat.SetDownloading(m.ID, false)
+				}
 				if shown && a.viewing {
 					a.media.SetDownloadError(m.ID, err)
 				}
@@ -333,6 +351,11 @@ func (a *App) needMedia(m store.Message) {
 			}
 		})
 	}()
+}
+
+// cancelMedia stops the download of m's media, if it runs.
+func (a *App) cancelMedia(m store.Message) {
+	a.inflight.stop(mediaKey{m.AccountID, m.ChatJID, m.ID})
 }
 
 // openMedia opens a chat's media message: photos, stickers and videos in the media view, which asks
@@ -387,13 +410,34 @@ func (a *App) mediaSender(m store.Message) string {
 	return a.label(m.AccountID, m.ChatJID)
 }
 
-// openFile opens a downloaded file with its Windows program; a file the cache refuses to open is
-// reported.
+// openTypesKey is the app-global setting listing the file types (".mod .xyz") opened without asking.
+const openTypesKey = "open_types"
+
+// openFile opens a downloaded file with its Windows program. A type the cache opens only when asked
+// is asked about first, unless remembered; a file the cache refuses to open is reported.
 func (a *App) openFile(path string) {
 	if a.locked {
 		return // nothing is shown, opened or sent behind the lock page
 	}
-	if err := a.cache.OpenInDefaultApp(path); err != nil {
+	err := a.cache.OpenInDefaultApp(path, false)
+	var unlisted *media.UnlistedError
+	if errors.As(err, &unlisted) {
+		types, _, terr := a.db.GetSetting("", openTypesKey)
+		logErr("read open types", terr)
+		known := slices.Contains(strings.Fields(types), unlisted.Ext)
+		if !known {
+			ok, remember, cerr := ui.ConfirmRemember(a.front(), a.pal, "Open this file?",
+				"This file has the "+unlisted.Ext+" extension. Are you sure you want to open it?", "Open", "Remember for this file type")
+			if logErr("ask to open", cerr); !ok || a.locked {
+				return
+			}
+			if remember {
+				logErr("save open types", a.db.SetSetting("", openTypesKey, strings.TrimSpace(types+" "+unlisted.Ext)))
+			}
+		}
+		err = a.cache.OpenInDefaultApp(path, true)
+	}
+	if err != nil {
 		logErr("open media", err)
 		a.alert("This file was not opened: " + err.Error())
 	}

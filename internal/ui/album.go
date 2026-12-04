@@ -124,8 +124,16 @@ func (v *ChatView) paintAlbum(c *walk.Canvas, r walk.Rectangle, b bubble, album 
 		size, count := albumLabel(b.albumBytes, len(album))
 		icon := square(pill.X+s(30), pill.Y+pill.Height/2, s(24))
 		text := walk.Rectangle{X: icon.X + icon.Width + s(10), Y: pill.Y + s(8), Width: pill.X + pill.Width - icon.X - icon.Width - s(18), Height: s(20)}
-		errs = append(errs, icons.FillRoundedARGB(c, pill, pill.Height/2, 0xcc000000),
-			icons.Draw(c, icons.IconDownload, icon, white),
+		errs = append(errs, icons.FillRoundedARGB(c, pill, pill.Height/2, 0xcc000000))
+		if pct, ok := downloadOf(album, v.downloading); ok {
+			errs = append(errs, v.downloadRing(c, icon, white, pct))
+			if pct >= 0 {
+				count = "Downloading " + strconv.Itoa(pct) + "%"
+			}
+		} else {
+			errs = append(errs, icons.Draw(c, icons.IconDownload, icon, white))
+		}
+		errs = append(errs,
 			drawText(c, dpi, size, bodyPt, walk.FontBold, white, text, leftText))
 		text.Y += s(20)
 		errs = append(errs, drawText(c, dpi, count, bodyPt, 0, white, text, leftText))
