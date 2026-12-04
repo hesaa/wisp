@@ -231,7 +231,7 @@ func TestCheckOpenable(t *testing.T) {
 	media := filepath.Join(root, "acct", "media")
 	good := touch(filepath.Join(media, "ok.pdf"))
 	want, _ := filepath.EvalSymlinks(good)
-	if got, err := c.checkOpenable(good); err != nil || got != want {
+	if got, err := c.checkOpenable(good, false); err != nil || got != want {
 		t.Fatalf("happy path: %q %v", got, err)
 	}
 
@@ -248,8 +248,23 @@ func TestCheckOpenable(t *testing.T) {
 		"missing file":   filepath.Join(media, "nope.pdf"),
 	}
 	for name, p := range cases {
-		if got, err := c.checkOpenable(p); err == nil {
+		if got, err := c.checkOpenable(p, false); err == nil {
 			t.Errorf("%s: accepted, resolved %q", name, got)
+		}
+	}
+
+	// An unknown type is asked about and opens anyway; a dangerous one never does.
+	mod := touch(filepath.Join(media, "song.mod"))
+	var unlisted *UnlistedError
+	if _, err := c.checkOpenable(mod, false); !errors.As(err, &unlisted) || unlisted.Ext != ".mod" {
+		t.Errorf(".mod without asking: %v, want an UnlistedError", err)
+	}
+	if _, err := c.checkOpenable(mod, true); err != nil {
+		t.Errorf(".mod anyway: %v", err)
+	}
+	for _, name := range []string{"bad.exe", "bad.bat", "bad.lnk", "bad.vbs", "bad.ps1", "bad.iso"} {
+		if _, err := c.checkOpenable(touch(filepath.Join(media, name)), true); err == nil || errors.As(err, &unlisted) {
+			t.Errorf("%s anyway: %v, want a refusal", name, err)
 		}
 	}
 
@@ -262,7 +277,7 @@ func TestCheckOpenable(t *testing.T) {
 			t.Skipf("cannot create symlink (%v) or junction (%v: %s); link-escape case skipped", err, jerr, out)
 		}
 	}
-	if got, err := c.checkOpenable(filepath.Join(link, "x.pdf")); err == nil {
+	if got, err := c.checkOpenable(filepath.Join(link, "x.pdf"), false); err == nil {
 		t.Errorf("link escape accepted, resolved %q", got)
 	}
 }
@@ -281,7 +296,7 @@ func TestMarkFromInternetWritesTheZoneStream(t *testing.T) {
 	if err != nil || string(zone) != "[ZoneTransfer]\r\nZoneId=3\r\n" {
 		t.Fatalf("Zone.Identifier = %q, %v", zone, err)
 	}
-	if _, err := c.checkOpenable(p); err != nil {
+	if _, err := c.checkOpenable(p, false); err != nil {
 		t.Fatalf("the marked file itself is refused: %v", err)
 	}
 	if n, err := c.GetCacheSizeBytes(); err != nil || n != int64(len(data)) {

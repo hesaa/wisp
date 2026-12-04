@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp" // register WebP decoder
@@ -38,6 +39,10 @@ var (
 	extRe     = regexp.MustCompile(`^\.[A-Za-z0-9]{1,8}$`)
 
 	openAllow = map[string]bool{}
+	// runsCode adds to Windows' own dangerous list types that run code or mount a disk without it.
+	runsCode = map[string]bool{".ps1": true, ".psm1": true, ".jar": true, ".iso": true, ".img": true, ".vhd": true, ".vhdx": true, ".msix": true, ".appx": true}
+
+	procAssocIsDangerous = windows.NewLazySystemDLL("shlwapi.dll").NewProc("AssocIsDangerous")
 )
 
 func init() {
@@ -360,10 +365,11 @@ func Missing(path string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
-// OpenInDefaultApp launches a cached file with its Windows default handler,
-// refusing paths outside the cache root and non-allowlisted extensions.
-func (c *Cache) OpenInDefaultApp(filePath string) error {
-	resolved, err := c.checkOpenable(filePath)
+// OpenInDefaultApp launches a cached file with its Windows default handler, refusing paths outside
+// the cache root and dangerous types. A type off the allowlist is refused with an *UnlistedError
+// unless anyway says the user chose to open it.
+func (c *Cache) OpenInDefaultApp(filePath string, anyway bool) error {
+	resolved, err := c.checkOpenable(filePath, anyway)
 	if err != nil {
 		return err
 	}
@@ -374,16 +380,55 @@ func (c *Cache) OpenInDefaultApp(filePath string) error {
 	return windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), p, nil, nil, windows.SW_SHOWNORMAL)
 }
 
-// checkOpenable returns the resolved path if it is inside the root and allowlisted.
-func (c *Cache) checkOpenable(filePath string) (string, error) {
+// UnlistedError refuses a type that is neither allowlisted nor dangerous: the user may open it anyway.
+type UnlistedError struct{ Ext string }
+
+func (e *UnlistedError) Error() string {
+	return fmt.Sprintf("media: %q files are opened only when asked", e.Ext)
+}
+
+// checkOpenable returns the resolved path if it is inside the root and allowlisted (or, with anyway,
+// of any type that is not dangerous).
+func (c *Cache) checkOpenable(filePath string, anyway bool) (string, error) {
 	resolved, err := c.inRoot(filePath)
 	if err != nil {
 		return "", err
 	}
-	if ext := strings.ToLower(filepath.Ext(resolved)); !openAllow[ext] {
+	switch ext := strings.ToLower(filepath.Ext(resolved)); {
+	case openAllow[ext]:
+	case dangerous(ext):
 		return "", fmt.Errorf("media: refusing to open %q files", ext)
+	case !anyway:
+		return "", &UnlistedError{Ext: ext}
 	}
 	return resolved, nil
+}
+
+// dangerous reports whether files ending ext can run code, by Windows' AssocIsDangerous and
+// runsCode; no extension, or a failed check, counts as dangerous.
+func dangerous(ext string) bool {
+	if ext == "" || runsCode[ext] || procAssocIsDangerous.Find() != nil {
+		return true
+	}
+	p, err := windows.UTF16PtrFromString(ext)
+	if err != nil {
+		return true
+	}
+	r, _, _ := procAssocIsDangerous.Call(uintptr(unsafe.Pointer(p)))
+	return r != 0
+}
+
+// ShowInFolder opens the cached file's folder in Explorer with the file selected.
+func (c *Cache) ShowInFolder(filePath string) error {
+	resolved, err := c.inRoot(filePath)
+	if err != nil {
+		return err
+	}
+	args, err := windows.UTF16PtrFromString(`/select,"` + resolved + `"`)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, windows.StringToUTF16Ptr("open"), windows.StringToUTF16Ptr("explorer.exe"), args, nil, windows.SW_SHOWNORMAL)
 }
 
 // inRoot resolves symlinks/.. and returns the real path if it lies inside the root.

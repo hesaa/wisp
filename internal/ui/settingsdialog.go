@@ -1255,67 +1255,84 @@ func (s *serial) drain() {
 // text, Cancel and the action button. The focus starts on Cancel; Esc cancels. It reports whether
 // the action was chosen.
 func Confirm(owner walk.Form, p theme.Palette, question, text, action string) (bool, error) {
-	return messageBox(owner, p, question, text, "Cancel", action, btnDanger)
+	ok, _, err := messageBox(owner, p, question, text, "Cancel", action, btnDanger, "")
+	return ok, err
+}
+
+// ConfirmRemember is Confirm with a switch labelled remember under the text, and a primary action
+// button: it also reports whether the switch was on.
+func ConfirmRemember(owner walk.Form, p theme.Palette, question, text, action, remember string) (ok, remembered bool, err error) {
+	return messageBox(owner, p, question, text, "Cancel", action, btnPrimary, remember)
 }
 
 // Alert tells of a problem in the same themed dialog as Confirm, with only an OK button.
 func Alert(owner walk.Form, p theme.Palette, title, text string) error {
-	_, err := messageBox(owner, p, title, text, "", "OK", btnPrimary)
+	_, _, err := messageBox(owner, p, title, text, "", "OK", btnPrimary, "")
 	return err
 }
 
 // messageBox is Confirm's dialog: cancelText names its Cancel button, none for ""; the focus starts on
-// it, else on the action button of kind.
-func messageBox(owner walk.Form, p theme.Palette, question, text, cancelText, action string, kind int) (bool, error) {
+// it, else on the action button of kind. remember, unless "", labels a switch whose state it reports.
+func messageBox(owner walk.Form, p theme.Palette, question, text, cancelText, action string, kind int, remember string) (bool, bool, error) {
 	dlg, err := walk.NewDialogWithFixedSize(owner)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer dlg.Dispose()
 	k := &kit{pal: p}
 	l := walk.NewVBoxLayout()
+	size := walk.Size{Width: 440, Height: 230}
+	if remember != "" {
+		size.Height += toggleH
+	}
 	if err := errors.Join(dlg.SetTitle(question), setBox(dlg, l, walk.Margins{HNear: 24, VNear: 20, HFar: 24, VFar: 20}), l.SetSpacing(8),
-		k.themed(dlg, false), dlg.SetMinMaxSize(walk.Size{Width: 440, Height: 230}, walk.Size{Width: 440, Height: 230})); err != nil {
-		return false, err
+		k.themed(dlg, false), dlg.SetMinMaxSize(size, size)); err != nil {
+		return false, false, err
 	}
 	if _, err := k.newLabel(dlg, question, 12, walk.FontBold, toneText, 28); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if _, err := k.newLabel(dlg, text, 10, 0, toneSecondary, 60); err != nil {
-		return false, err
+		return false, false, err
+	}
+	var sw *toggle
+	if remember != "" {
+		if sw, err = k.newToggle(dlg, remember, "", "on", ""); err != nil {
+			return false, false, err
+		}
 	}
 	spacer, err := walk.NewVSpacer(dlg)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	row, err := k.newRow(dlg, fieldH)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	gap, err := walk.NewHSpacer(row)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var first *button
 	if cancelText != "" {
 		if first, err = k.newButton(row, cancelText, btnPlain, 100, dlg.Cancel); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 	act, err := k.newButton(row, action, kind, 130, dlg.Accept)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if first == nil {
 		first = act
 	}
 	if err := errors.Join(fillRest(dlg, spacer), fillRest(row, gap), escCloses(dlg)); err != nil {
-		return false, err
+		return false, false, err
 	}
 	dlg.Starting().Attach(func() { focusOn(first) })
 	dlg.SendMessage(win.WM_CHANGEUISTATE, win.UIS_INITIALIZE, 0)
 	logErr("confirm title bar", titleBar(dlg, isDark(p)))
-	return dlg.Run() == walk.DlgCmdOK, nil
+	return dlg.Run() == walk.DlgCmdOK, sw != nil && sw.on, nil
 }
 
 // escCloses makes Esc cancel dlg: walk routes Esc (IDCANCEL) only to a cancel button, so it gets a

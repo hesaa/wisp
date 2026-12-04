@@ -54,6 +54,7 @@ type Backend interface {
 	SetPresenceAll(ctx context.Context, p types.Presence) error
 	MarkRead(ctx context.Context, msgs []store.Message, selfOnly bool) error
 	DownloadMedia(ctx context.Context, msg store.Message) (string, error)
+	DownloadMediaProgress(ctx context.Context, msg store.Message, progress func(pct int)) (string, error)
 	ProfilePicture(ctx context.Context, accountID, jid, knownID string, full bool) (whatsapp.Picture, bool, error)
 	FetchPicture(ctx context.Context, rawURL string) ([]byte, error)
 	About(ctx context.Context, accountID, jid string) (string, error)
@@ -361,6 +362,9 @@ func (a *App) build() error {
 	a.media.OnClose(a.closeMedia)
 	a.media.OnNeedMedia(a.needMedia)
 	a.media.OnOpenWith(a.openFile)
+	a.chat.OnCancelMedia(a.cancelMedia)
+	a.media.OnCancelMedia(a.cancelMedia)
+	a.chat.OnShowInFolder(func(path string) { logErr("show in folder", a.cache.ShowInFolder(path)) })
 	a.info.OnClose(a.closeInfo)
 	a.info.OnRetry(a.loadInfo)
 	a.info.OnOpenChat(func(jid string) {
@@ -1005,11 +1009,15 @@ func (a *App) reset() {
 
 // alert shows a problem the user should know about over the window in front.
 func (a *App) alert(text string) {
-	var owner walk.Form = a.mw
+	logErr("alert", ui.Alert(a.front(), a.pal, "Something went wrong", text))
+}
+
+// front is the window in front, to show a dialog over.
+func (a *App) front() walk.Form {
 	if f := walk.App().ActiveForm(); f != nil {
-		owner = f
+		return f
 	}
-	logErr("alert", ui.Alert(owner, a.pal, "Something went wrong", text))
+	return a.mw
 }
 
 // logErr logs a failure that has no caller to return it to.

@@ -329,19 +329,27 @@ func totalUnread(unread map[string]int, accounts []string) int {
 // are in) and chats.
 type mediaKey struct{ acct, chat, id string }
 
-// inflight holds the downloads under way, shared by the chat view and the status viewer.
-type inflight map[mediaKey]bool
+// inflight holds the downloads under way, shared by the chat view and the status viewer, with what
+// cancels each.
+type inflight map[mediaKey]context.CancelFunc
 
-// start reports whether k may start: false while it is already running.
-func (f inflight) start(k mediaKey) bool {
-	if f[k] {
+// start reports whether k may start, cancelled by cancel: false while it is already running.
+func (f inflight) start(k mediaKey, cancel context.CancelFunc) bool {
+	if _, ok := f[k]; ok {
 		return false
 	}
-	f[k] = true
+	f[k] = cancel
 	return true
 }
 
 func (f inflight) done(k mediaKey) { delete(f, k) }
+
+// stop cancels download k if it runs; done still follows once it has stopped.
+func (f inflight) stop(k mediaKey) {
+	if cancel, ok := f[k]; ok {
+		cancel()
+	}
+}
 
 // view is what the window shows: the active account, the open chat and its paging, and every
 // account's unread total.

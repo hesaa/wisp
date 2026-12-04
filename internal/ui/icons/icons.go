@@ -6,6 +6,7 @@
 package icons
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -53,6 +54,7 @@ const (
 	IconTrash     // bin with a lid: delete a message
 	IconForward   // curved arrow on: forward a message
 	IconEdit      // pencil: edit a message
+	IconFolder    // a file folder: show a file in Explorer
 )
 
 const (
@@ -177,6 +179,7 @@ var definitions = map[Icon][]op{
 	IconPaste:     {poly(8, 5, 5, 5, 5, 21, 19, 21, 19, 5, 16, 5), poly(8, 3, 16, 3, 16, 7, 8, 7, 8, 3)},
 	IconSelectAll: {poly(4, 4, 20, 4, 20, 20, 4, 20, 4, 4), poly(8, 12, 11, 15, 16, 9)},
 	IconForward:   {poly(15, 5, 20, 10, 15, 15), poly(20, 10, 11, 10, 7, 11, 4.5, 13.5, 3.5, 17, 3.5, 19)},
+	IconFolder:    {poly(3.5, 5.5, 9.5, 5.5, 11.5, 8, 20.5, 8, 20.5, 19, 3.5, 19, 3.5, 5.5)},
 	IconEdit:      {poly(4, 20, 4.5, 16, 15.5, 5, 19, 8.5, 8, 19.5, 4, 20), poly(13, 7.5, 16.5, 11)},
 	IconTrash:     {poly(4, 6.5, 20, 6.5), poly(9.5, 6.5, 9.5, 4, 14.5, 4, 14.5, 6.5), poly(6, 6.5, 7, 20, 17, 20, 18, 6.5), poly(10, 10, 10, 16.5), poly(14, 10, 14, 16.5)},
 }
@@ -193,6 +196,11 @@ func render(g uintptr, id Icon, b walk.Rectangle, c walk.Color) error {
 	if !ok {
 		return fmt.Errorf("icons: unknown icon %d", id)
 	}
+	return renderOps(g, ops, b, c)
+}
+
+// renderOps strokes ops, on the 24-unit grid, onto GDI+ graphics g, fitted and centred in b.
+func renderOps(g uintptr, ops []op, b walk.Rectangle, c walk.Color) error {
 	if err := call(pSetSmoothingMode, g, smoothingAntiAlias); err != nil {
 		return err
 	}
@@ -247,6 +255,42 @@ func Draw(c *walk.Canvas, id Icon, bounds walk.Rectangle, color walk.Color) erro
 	}
 	defer call(pDeleteGraphics, g)
 	return render(g, id, bounds, color)
+}
+
+// Spinner strokes a busy spinner in colour c onto canvas, fitted into bounds (pixels): a faint ring
+// and a quarter arc on it starting at start degrees, which the caller turns a little each frame.
+func Spinner(c *walk.Canvas, bounds walk.Rectangle, color walk.Color, start float32) error {
+	return ring(c, bounds, color, start, 100)
+}
+
+// Progress strokes a progress ring in colour c onto canvas, fitted into bounds (pixels): a faint
+// ring, and on it an arc clockwise from 12 o'clock over frac (0-1) of the way round.
+func Progress(c *walk.Canvas, bounds walk.Rectangle, color walk.Color, frac float32) error {
+	return ring(c, bounds, color, -90, 360*max(0, min(frac, 1)))
+}
+
+// ring strokes a faint ring and, sweep degrees from start on it, an arc in color.
+func ring(c *walk.Canvas, bounds walk.Rectangle, color walk.Color, start, sweep float32) error {
+	if bounds.Width <= 0 || bounds.Height <= 0 {
+		return fmt.Errorf("icons: empty bounds")
+	}
+	if err := startup(); err != nil {
+		return err
+	}
+	var g uintptr
+	if err := call(pCreateFromHDC, uintptr(c.HDC()), uintptr(unsafe.Pointer(&g))); err != nil {
+		return err
+	}
+	defer call(pDeleteGraphics, g)
+	faint := walk.RGB(byte(int(color.R())/3), byte(int(color.G())/3), byte(int(color.B())/3))
+	if color.R() < 128 { // a dark ring on a light page: the track fades towards white
+		faint = walk.RGB(byte(170+int(color.R())/3), byte(170+int(color.G())/3), byte(170+int(color.B())/3))
+	}
+	err := renderOps(g, []op{ellipse(4, 4, 16, 16)}, bounds, faint)
+	if sweep > 0 {
+		err = errors.Join(err, renderOps(g, []op{arc(4, 4, 16, 16, start, sweep)}, bounds, color))
+	}
+	return err
 }
 
 // Fill paints an anti-aliased capsule in color filling bounds (pixels): a circle when bounds is

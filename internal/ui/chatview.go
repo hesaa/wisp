@@ -10,11 +10,13 @@ import (
 	_ "image/jpeg" // embedded previews and cached thumbnails
 	_ "image/png"  // sticker previews
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -43,6 +45,9 @@ const (
 	msgFormat = walk.TextWordbreak | walk.TextNoPrefix
 	// autoScrollTick is how often a selection dragged past the top or bottom edge scrolls the view.
 	autoScrollTick = 30 * time.Millisecond
+	// spinTick and spinDeg turn a download's spinner about once a second.
+	spinTick = 40 * time.Millisecond
+	spinDeg  = 15
 )
 
 var (
@@ -74,6 +79,9 @@ type ChatView struct {
 	cdpi        int               // DPI of the paint canvas; text is measured with its fonts
 	focus       string            // keyboard-focused message ID
 	requested   map[string]bool   // images whose download was requested on sight
+	downloading map[string]int    // media whose download runs: its percent, -1 (a spinner) until known
+	spin        float32           // the spinners' angle, in degrees
+	spinStop    chan struct{}     // ends the spinner tick; nil while none runs
 	autoFetch   bool              // request images as they come into view (media.autodownload_images)
 	thumbFiles  map[string]string // Cache.Thumbnail of a downloaded image; "" when it has none
 	thumbBusy   map[string]bool
@@ -123,6 +131,8 @@ type ChatView struct {
 	hasMessage        func(id string) bool
 	onNeedLinkPreview func(store.Message)
 	onOpenLink        func(url string)
+	onShowInFolder    func(path string)
+	onCancelMedia     func(store.Message)
 	onCheckPhone      func(raw string, done func(registered bool, display, jid string))
 	onOpenPhoneChat   func(jid, display string)
 }
@@ -255,7 +265,7 @@ func NewChatView(parent walk.Container, p theme.Palette, cache *media.Cache, sen
 	v := &ChatView{Composite: comp, pal: p, cache: cache, cdpi: canvasDPI(), autoFetch: true, linkPreviews: true,
 		lay:   chatLayout{linkPreviews: true},
 		anims: map[string]*animation{}, still: map[string]bool{},
-		picked: map[string]bool{}, requested: map[string]bool{}, thumbFiles: map[string]string{}, thumbBusy: map[string]bool{},
+		picked: map[string]bool{}, requested: map[string]bool{}, downloading: map[string]int{}, thumbFiles: map[string]string{}, thumbBusy: map[string]bool{},
 		linkRequested: map[string]bool{}, linkThumbBusy: map[string]bool{},
 		bitmaps: newLRU(thumbCacheSize, func(t thumbBitmap) {
 			if t.bmp != nil {
@@ -374,6 +384,13 @@ func (v *ChatView) OnNeedLinkPreview(fn func(m store.Message)) { v.onNeedLinkPre
 
 // OnOpenLink sets the handler called when the user chooses Open link from a link popup or menu.
 func (v *ChatView) OnOpenLink(fn func(url string)) { v.onOpenLink = fn }
+
+// OnCancelMedia sets what stops a running download; set, a click on downloading media calls it.
+func (v *ChatView) OnCancelMedia(fn func(store.Message)) { v.onCancelMedia = fn }
+
+// OnShowInFolder sets what shows a downloaded file in Explorer; set, the message popup offers the
+// file actions.
+func (v *ChatView) OnShowInFolder(fn func(path string)) { v.onShowInFolder = fn }
 
 // OnCheckPhone sets the handler called on the UI thread when a phone popup checks whether raw is on
 // WhatsApp. Callers should invoke done on the UI thread; done also safely marshals onto the UI
@@ -535,6 +552,7 @@ func (v *ChatView) SetChat(accountID, chatJID, name string, isGroup bool, firstP
 	v.linkBitmaps.clear()
 	v.stopAnims()
 	clear(v.requested)
+	clear(v.downloading)
 	clear(v.thumbFiles)
 	clear(v.thumbBusy)
 	clear(v.linkRequested)
@@ -619,6 +637,7 @@ func (v *ChatView) SetMediaPath(id, path string) {
 		return
 	}
 	v.msgs[i].MediaPath = path
+	delete(v.downloading, id)
 	delete(v.thumbFiles, id)
 	v.stopAnim(id)
 	delete(v.still, id)
@@ -627,6 +646,91 @@ func (v *ChatView) SetMediaPath(id, path string) {
 	logErr("chat layout", v.relayout(false))
 	logErr("chat repaint", v.canvas.Invalidate())
 	v.settle()
+}
+
+// SetDownloading shows (on) or takes away the spinner on message id's media while its download runs;
+// SetMediaPath takes it away too.
+func (v *ChatView) SetDownloading(id string, on bool) {
+	if !on {
+		delete(v.downloading, id)
+		logErr("chat repaint", v.canvas.Invalidate())
+		return
+	}
+	if _, ok := v.downloading[id]; !ok {
+		v.downloading[id] = -1
+	}
+	if v.spinStop == nil {
+		v.spinStop = every(spinTick, func() { v.canvas.Synchronize(v.spinStep) })
+	}
+}
+
+// SetDownloadProgress shows how far (0-100) message id's running download has come.
+func (v *ChatView) SetDownloadProgress(id string, pct int) {
+	if _, ok := v.downloading[id]; ok {
+		v.downloading[id] = pct
+		v.repaintDownloads()
+	}
+}
+
+// spinStep turns the spinners of downloads whose progress is not known yet; with none left, the
+// tick stops.
+func (v *ChatView) spinStep() {
+	if !slices.Contains(slices.Collect(maps.Values(v.downloading)), -1) {
+		if v.spinStop != nil {
+			close(v.spinStop)
+			v.spinStop = nil
+		}
+		return
+	}
+	v.spin = float32(math.Mod(float64(v.spin+spinDeg), 360))
+	v.repaintDownloads()
+}
+
+// repaintDownloads repaints the media in view whose download runs.
+func (v *ChatView) repaintDownloads() {
+	if len(v.lay.tops) != len(v.msgs) {
+		return
+	}
+	first, last := v.visible()
+	for i := first; i < last; i++ {
+		b := v.lay.cache[v.msgs[i].ID]
+		n := min(max(b.album, 1), len(v.msgs)-i) // an album shows its photos' downloads
+		if _, ok := downloadOf(v.msgs[i:i+n], v.downloading); ok {
+			v.repaintBox(i, b.thumb)
+			v.repaintBox(i, b.card)
+		}
+	}
+}
+
+// downloadOf is how far the running downloads of msgs have come together: their mean percent, -1 while
+// none has started; ok is false when none of msgs is downloading.
+func downloadOf(msgs []store.Message, downloading map[string]int) (pct int, ok bool) {
+	sum, n := 0, 0
+	for _, m := range msgs {
+		if p, in := downloading[m.ID]; in {
+			sum, n = sum+max(p, 0), n+1
+			ok = ok || p >= 0
+		}
+	}
+	switch {
+	case n == 0:
+		return 0, false
+	case !ok:
+		return -1, true
+	}
+	return sum / n, true
+}
+
+// downloadRing draws in r a download's spinner (pct -1) or progress ring, with the X that cancels it
+// inside.
+func (v *ChatView) downloadRing(c *walk.Canvas, r walk.Rectangle, color walk.Color, pct int) error {
+	var ring error
+	if pct < 0 {
+		ring = icons.Spinner(c, r, color, v.spin)
+	} else {
+		ring = icons.Progress(c, r, color, float32(pct)/100)
+	}
+	return errors.Join(ring, icons.Draw(c, icons.IconClose, square(r.X+r.Width/2, r.Y+r.Height/2, r.Width*3/5), color))
 }
 
 // Remove drops message id of accountID's chat chatJID (deleted for me) when that chat is open.
@@ -1221,6 +1325,9 @@ func (v *ChatView) mouseDown(x, y int, b walk.MouseButton) {
 			return
 		}
 	}
+	if v.cancelClick(i, x, y-v.screenY(i), n, mods) {
+		return
+	}
 	if bub.album > 0 {
 		album := slices.Clone(v.msgs[i : i+bub.album])
 		k, all, ok := albumHit(bub, x, y-v.screenY(i), v.canvas.DPI(), albumMissing(album))
@@ -1237,6 +1344,34 @@ func (v *ChatView) mouseDown(x, y int, b walk.MouseButton) {
 		}
 	}
 	v.activate(m, clickOpens(m.Type, v.lay.cache[m.ID], x, y-v.screenY(i), n, mods, v.dragging))
+}
+
+// cancelClick cancels the downloads under a single plain press at (x, y) (y from the bubble's top) on
+// message i: on the picture or card of downloading media, or on an album's download pill while any
+// of its photos downloads. It reports whether it did.
+func (v *ChatView) cancelClick(i, x, y, n int, mods walk.Modifiers) bool {
+	b := v.lay.cache[v.msgs[i].ID]
+	if v.onCancelMedia == nil || n != 1 || mods != 0 || v.dragging {
+		return false
+	}
+	group := v.msgs[i : i+1]
+	if b.album > 0 {
+		group = v.msgs[i:min(i+b.album, len(v.msgs))]
+		if _, all, _ := albumHit(b, x, y, v.canvas.DPI(), albumMissing(group)); !all {
+			return false
+		}
+	} else if !in(b.thumb, x, y) && !in(b.card, x, y) {
+		return false
+	}
+	if _, ok := downloadOf(group, v.downloading); !ok {
+		return false
+	}
+	for _, m := range slices.Clone(group) {
+		if _, dl := v.downloading[m.ID]; dl {
+			v.onCancelMedia(m)
+		}
+	}
+	return true
 }
 
 // clickOpens reports whether the nth press in a row at (x, y) (y from the bubble's top) opens a
@@ -1592,6 +1727,7 @@ type msgActs struct {
 	revocable bool // "Delete for everyone"
 	editable  bool // "Edit"
 	forward   int  // how many messages "Forward" sends; 0 hides it
+	file      bool // its file is downloaded: "Show in folder", "Save as…" (and "Copy file name")
 }
 
 // messagePopupModel is the popup of message m, laid out as b: the reaction bar, the message's own
@@ -1611,6 +1747,13 @@ func messagePopupModel(m store.Message, b bubble, sender func(jid string) string
 	pm.items = append(pm.items,
 		popupItem{action: popupCopy, icon: icons.IconCopy, label: "Copy"},
 		popupItem{action: popupSelect, icon: icons.IconCheck, label: "Select"})
+	if acts.file {
+		pm.items = append(pm.items, popupItem{action: popupShowInFolder, icon: icons.IconFolder, label: "Show in folder"},
+			popupItem{action: popupSaveAs, icon: icons.IconDownload, label: "Save as…"})
+		if b.info.name != "" {
+			pm.items = append(pm.items, popupItem{action: popupCopyFileName, icon: icons.IconCopy, label: "Copy file name", raw: b.info.name})
+		}
+	}
 	if b.kind != kindSystem && m.Type != "revoked" {
 		pm.bar, pm.own = quickReactions, ownReaction(&m)
 		pm.items = append(pm.items, popupItem{action: popupReact, icon: icons.IconEmoji, label: "React"})
@@ -1700,6 +1843,7 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 		revocable: v.revocable != nil && v.revocable(m),
 		editable:  v.onEdit != nil && v.editable(m) && len(v.picked) <= 1,
 		forward:   len(fwd),
+		file:      v.onShowInFolder != nil && !needsDownload(m),
 	}
 	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender, acts), pt, nil)
 	if !ok {
@@ -1736,6 +1880,13 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 		v.onForward(fwd)
 	case popupEdit:
 		v.onEdit(m)
+	case popupShowInFolder:
+		v.onShowInFolder(m.MediaPath)
+	case popupSaveAs:
+		name := cmp.Or(v.lay.cache[m.ID].info.name, "Wisp "+time.Unix(m.Timestamp, 0).Format("2006-01-02 15.04.05")+filepath.Ext(m.MediaPath))
+		saveCopyAs(v.Form(), v.pal, m.MediaPath, name, func() bool { return false })
+	case popupCopyFileName:
+		v.toClipboard(it.raw)
 	case popupDeleteForMe, popupDeleteForAll:
 		if v.onDelete != nil {
 			v.onDelete(m, it.action == popupDeleteForAll)
@@ -2018,11 +2169,18 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 				radius = r.Width / 2
 			}
 			errs = append(errs, icons.FillRounded(c, r, radius, theme.Color(p.ChatBg)))
-			if !b.play && m.MediaPath == "" {
+			if _, dl := v.downloading[m.ID]; !b.play && m.MediaPath == "" && !dl {
 				errs = append(errs, icons.Draw(c, icons.IconDownload, square(r.X+r.Width/2, r.Y+r.Height/2, s(36)), secondary))
 			}
 		}
-		if b.play && !playing {
+		if pct, dl := v.downloading[m.ID]; dl {
+			disc, white := square(r.X+r.Width/2, r.Y+r.Height/2, s(48)), walk.RGB(255, 255, 255)
+			errs = append(errs, icons.FillARGB(c, disc, 0x99000000), v.downloadRing(c, inset(disc, s(4)), white, pct))
+			if badge := (walk.Rectangle{X: disc.X - s(4), Y: disc.Y + disc.Height + s(6), Width: disc.Width + s(8), Height: s(18)}); pct >= 0 && badge.Y+badge.Height <= r.Y+r.Height {
+				errs = append(errs, icons.FillRoundedARGB(c, badge, badge.Height/2, 0x99000000),
+					drawText(c, dpi, strconv.Itoa(pct)+"%", 9, walk.FontBold, white, badge, centerText))
+			}
+		} else if b.play && !playing {
 			disc := square(r.X+r.Width/2, r.Y+r.Height/2, s(40))
 			errs = append(errs,
 				icons.FillARGB(c, disc, 0x99000000),
@@ -2045,12 +2203,19 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 			sub.Width = title.Width
 		}
 		name, size := cardLabels(m, b.info)
+		pct, loading := v.downloading[m.ID]
+		if loading && pct >= 0 {
+			size = strings.TrimSuffix(fmt.Sprintf("%d%% · %s", pct, size), " · ")
+		}
 		errs = append(errs,
 			icons.FillRounded(c, card, s(6), theme.Color(p.ChatBg)),
 			icons.Draw(c, cardIcons[m.Type], icon, secondary),
 			drawText(c, dpi, name, bodyPt, 0, theme.Color(p.Text), title, leftText),
 			drawText(c, dpi, size, metaPt, 0, secondary, sub, leftText))
-		if m.MediaPath == "" {
+		switch {
+		case loading:
+			errs = append(errs, v.downloadRing(c, dl, secondary, pct))
+		case m.MediaPath == "":
 			errs = append(errs, icons.Draw(c, icons.IconDownload, dl, secondary))
 		}
 	}

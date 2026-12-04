@@ -50,6 +50,9 @@ const (
 	popupDeleteForAll
 	popupForward // the message popup's forward (of the picked messages) and edit
 	popupEdit
+	popupShowInFolder // the message popup's file actions, on its downloaded file
+	popupSaveAs
+	popupCopyFileName
 )
 
 type popupItem struct {

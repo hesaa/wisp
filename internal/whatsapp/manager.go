@@ -1201,6 +1201,12 @@ func (m *Manager) Logout(ctx context.Context, accountID string) error {
 // DownloadMedia fetches the attachment of a stored media message into the cache, records the cached
 // path on the message and returns it.
 func (m *Manager) DownloadMedia(ctx context.Context, msg store.Message) (string, error) {
+	return m.DownloadMediaProgress(ctx, msg, nil)
+}
+
+// DownloadMediaProgress is DownloadMedia telling progress, unless nil, each whole percent of the
+// file that arrives (0-100), on the downloading goroutine.
+func (m *Manager) DownloadMediaProgress(ctx context.Context, msg store.Message, progress func(pct int)) (string, error) {
 	cli, err := m.client(msg.AccountID)
 	if err != nil {
 		return "", err
@@ -1209,6 +1215,7 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg store.Message) (string,
 		proto.Message
 		whatsmeow.DownloadableMessage
 		GetMimetype() string
+		GetFileLength() uint64
 	}
 	switch msg.Type {
 	case TypeImage:
@@ -1234,7 +1241,11 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg store.Message) (string,
 	defer os.Remove(tmp.Name())
 	defer tmp.Close() // runs before the Remove
 	// shortcut: downloads to a temp file then copies into the cache; adopt the temp file directly if disk I/O matters
-	if err := cli.DownloadToFile(ctx, dl, tmp); err != nil {
+	var file whatsmeow.File = tmp
+	if progress != nil {
+		file = &progressFile{File: tmp, total: int64(dl.GetFileLength()), last: -1, report: progress}
+	}
+	if err := cli.DownloadToFile(ctx, dl, file); err != nil {
 		return "", err
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
@@ -1253,6 +1264,42 @@ func (m *Manager) DownloadMedia(ctx context.Context, msg store.Message) (string,
 		log.Printf("whatsapp: mark of the web on %s: %v", filepath.Base(path), err)
 	}
 	return path, m.store.SetMediaPath(msg.AccountID, msg.ChatJID, msg.ID, path)
+}
+
+// progressFile counts the bytes a download writes through it, telling report each new whole percent
+// of total. A Seek back to the start (a retry) counts again from 0; decrypting in place uses WriteAt,
+// which is not counted.
+type progressFile struct {
+	*os.File
+	done, total int64
+	last        int
+	report      func(pct int)
+}
+
+func (f *progressFile) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	f.done += int64(n)
+	if f.total > 0 {
+		// the encrypted stream is a little longer than the file: hold at 99 until it is all checked
+		if pct := int(min(f.done*100/f.total, 99)); pct != f.last {
+			f.last = pct
+			f.report(pct)
+		}
+	}
+	return n, err
+}
+
+// ReadFrom hides os.File's, which would write around Write.
+func (f *progressFile) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(struct{ io.Writer }{f}, r)
+}
+
+func (f *progressFile) Seek(offset int64, whence int) (int64, error) {
+	pos, err := f.File.Seek(offset, whence)
+	if err == nil && pos == 0 {
+		f.done = 0
+	}
+	return pos, err
 }
 
 // Close disconnects every account and closes the session database.
