@@ -5,6 +5,8 @@ package whatsapp
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +20,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -42,6 +45,14 @@ const (
 	TypeAudio       = "audio"
 	TypeDocument    = "document"
 	TypeSticker     = "sticker"
+	TypeContact     = "contact"
+	TypeGroupInvite = "group_invite"
+	TypeLocation    = "location"
+	TypePoll        = "poll"
+	TypeCall        = "call"
+	TypeEvent       = "event"
+	TypeProduct     = "product"
+	TypeOrder       = "order"
 	TypeRevoked     = "revoked"     // deleted for everyone; Body holds revokedBody
 	TypeUnsupported = "unsupported" // a message kind this app cannot show yet; kept (as read), not dropped
 )
@@ -66,10 +77,17 @@ type waClient interface {
 	UploadReader(ctx context.Context, plaintext io.Reader, tempFile io.ReadWriteSeeker, appInfo whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
 	DownloadToFile(ctx context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error
 	ParseWebMessage(chatJID types.JID, webMsg *waWeb.WebMessageInfo) (*events.Message, error)
+	DecryptSecretEncryptedMessage(ctx context.Context, evt *events.Message) (*waE2E.Message, error)
+	DecryptPollVote(ctx context.Context, vote *events.Message) (*waE2E.PollVoteMessage, error)
+	BuildPollVote(ctx context.Context, pollInfo *types.MessageInfo, optionNames []string) (*waE2E.Message, error)
 	PNForLID(ctx context.Context, lid types.JID) (types.JID, error) // empty JID when unknown
 	ContactName(ctx context.Context, jid types.JID) (string, error) // address-book name, "" when unknown
 	AllContacts(ctx context.Context) (map[types.JID]types.ContactInfo, error)
 	GetGroupInfo(ctx context.Context, jid types.JID) (*types.GroupInfo, error)
+	GetGroupInfoFromInvite(ctx context.Context, jid, inviter types.JID, code string, expiration int64) (*types.GroupInfo, error)
+	JoinGroupWithInvite(ctx context.Context, jid, inviter types.JID, code string, expiration int64) error
+	GetGroupInfoFromLink(ctx context.Context, code string) (*types.GroupInfo, error)
+	JoinGroupWithLink(ctx context.Context, code string) (types.JID, error)
 	GetProfilePictureInfo(ctx context.Context, jid types.JID, params *whatsmeow.GetProfilePictureParams) (*types.ProfilePictureInfo, error)
 	GetUserInfo(ctx context.Context, jids []types.JID) (map[types.JID]types.UserInfo, error)
 	IsOnWhatsApp(ctx context.Context, phones []string) ([]types.IsOnWhatsAppResponse, error)
@@ -165,11 +183,17 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 			return err
 		}
 		logReceivedMessage(id, info, rawSender, pnJID, e.Message)
-		if pm := e.Message.GetProtocolMessage(); pm != nil {
+		if sem := unwrap(e.Message).GetSecretEncryptedMessage(); sem != nil {
+			return m.reviseSecretEdit(ctx, id, cli, e, info, sem)
+		}
+		if pm := unwrap(e.Message).GetProtocolMessage(); pm != nil {
 			return m.revise(ctx, id, cli, info, pm)
 		}
 		if r := unwrap(e.Message).GetReactionMessage(); r != nil {
 			return m.setReactions(id, liveReaction(id, info, r))
+		}
+		if pu := unwrap(e.Message).GetPollUpdateMessage(); pu != nil {
+			return m.recordPollVote(ctx, id, cli, e, info, pu)
 		}
 		msg, ok, err := toStoreMessage(id, info, e.Message)
 		if err != nil || !ok {
@@ -292,6 +316,8 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 	case *events.PushNameSetting:
 		log.Printf("whatsapp [%s]: push_name_setting recv", id)
 		m.emit(PushNameEvent{AccountID: id})
+	case *events.IdentityChange:
+		return m.recordIdentityChange(ctx, id, cli, e)
 	case *events.Picture:
 		log.Printf("whatsapp [%s]: picture recv jid=%s", id, e.JID)
 		jid := e.JID.ToNonAD().String()
@@ -466,7 +492,7 @@ func (m *Manager) syncContacts(ctx context.Context, id string, cli waClient) {
 }
 
 // refetchSetting records that an account's unsupported messages were asked for again.
-const refetchSetting = "refetch_unsupported_v1"
+const refetchSetting = "refetch_unsupported_v2"
 
 // refetchUnsupported asks the phone, once per account, to send again the chats holding messages
 // an older version stored as unsupported; the replies arrive as on-demand history syncs, whose
@@ -572,6 +598,40 @@ func maskedName(s string) bool {
 	return hasMask
 }
 
+// reviseSecretEdit decrypts a SecretEncryptedMessage edit (using the event's pre-pnSource wire
+// JIDs to match the stored message secret) and applies it through revise.
+func (m *Manager) reviseSecretEdit(ctx context.Context, id string, cli waClient, rawEvt *events.Message, info types.MessageInfo, sem *waE2E.SecretEncryptedMessage) error {
+	if sem.GetSecretEncType() != waE2E.SecretEncryptedMessage_MESSAGE_EDIT {
+		return nil
+	}
+	ev := rawEvt
+	if rawEvt.Message.GetSecretEncryptedMessage() == nil {
+		copyEvt := *rawEvt
+		copyEvt.Message = unwrap(rawEvt.Message)
+		ev = &copyEvt
+	}
+	dec, err := cli.DecryptSecretEncryptedMessage(ctx, ev)
+	if err != nil {
+		if errors.Is(err, whatsmeow.ErrOriginalMessageSecretNotFound) {
+			log.Printf("whatsapp [%s]: secret_edit skipped id=%s target_key=%s: %v", id, info.ID, sem.GetTargetMessageKey().GetID(), err)
+			return nil
+		}
+		return err
+	}
+	pm := unwrap(dec).GetProtocolMessage()
+	if pm == nil {
+		pm = &waE2E.ProtocolMessage{
+			Type:          waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key:           sem.GetTargetMessageKey(),
+			EditedMessage: dec,
+		}
+	} else if pm.GetKey().GetID() == "" && sem.GetTargetMessageKey() != nil {
+		pm = proto.Clone(pm).(*waE2E.ProtocolMessage)
+		pm.Key = sem.GetTargetMessageKey()
+	}
+	return m.revise(ctx, id, cli, info, pm)
+}
+
 // revise applies an edit or a delete-for-everyone sent by the target message's own author; anything
 // else (a forged edit, a group admin deleting someone else's message) changes nothing. Other
 // protocol messages (key shares, history-sync notices, ...) are signalling and ignored.
@@ -579,15 +639,16 @@ func (m *Manager) revise(ctx context.Context, id string, cli waClient, info type
 	if pm.Type == nil {
 		return nil // REVOKE is the zero value: never infer it from a missing type
 	}
-	var typ, body string
+	var typ, body, mentions string
 	var link store.LinkPreview // a revoke, or an edit without one, drops the old preview
 	switch pm.GetType() {
 	case waE2E.ProtocolMessage_MESSAGE_EDIT:
-		t, b, _, skip := content(pm.GetEditedMessage())
+		edited := unwrap(pm.GetEditedMessage())
+		t, b, _, skip := content(edited)
 		if skip || t == TypeUnsupported {
 			return nil
 		}
-		body, link = b, linkPreviewOf(unwrap(pm.GetEditedMessage()))
+		body, mentions, link = b, mentionsOf(edited), linkPreviewOf(edited)
 		log.Printf("whatsapp [%s]: revise message_edit id=%s target_key=%s new_body=%q", id, info.ID, pm.GetKey().GetID(), body)
 	case waE2E.ProtocolMessage_REVOKE:
 		typ, body = TypeRevoked, revokedBody
@@ -599,7 +660,7 @@ func (m *Manager) revise(ctx context.Context, id string, cli waClient, info type
 	if ok, err := m.isAuthor(ctx, id, cli, info, chat, target); err != nil || !ok {
 		return err
 	}
-	changed, err := m.store.ReviseMessage(id, chat, target, typ, body, link)
+	changed, err := m.store.ReviseMessage(id, chat, target, typ, body, mentions, link)
 	if err == nil && changed {
 		m.emit(RevisedEvent{AccountID: id, ChatJID: chat, ID: target})
 	}
@@ -633,21 +694,74 @@ func liveReaction(id string, info types.MessageInfo, r *waE2E.ReactionMessage) s
 // historyReaction is the reaction r kept on the archived message target of chat; its sender is
 // mapped to a phone-number JID like message senders.
 func historyReaction(ctx context.Context, cli waClient, id string, chat types.JID, target string, r *waWeb.Reaction) (store.Reaction, error) {
-	sender := ownJID(id)
-	if !r.GetKey().GetFromMe() {
-		jid := chat // a DM: the partner
-		if p := r.GetKey().GetParticipant(); p != "" {
-			var err error
-			if jid, err = types.ParseJID(p); err == nil {
-				jid, err = toPN(ctx, cli, jid, types.EmptyJID)
-			}
-			if err != nil {
-				return store.Reaction{}, err
-			}
-		}
-		sender = jid.ToNonAD().String()
+	sender, err := historyKeySender(ctx, cli, id, chat, r.GetKey())
+	if err != nil {
+		return store.Reaction{}, err
 	}
 	return store.Reaction{ChatJID: chat.String(), MessageID: target, SenderJID: sender, Emoji: r.GetText(), TS: r.GetSenderTimestampMS()}, nil
+}
+
+func historyKeySender(ctx context.Context, cli waClient, id string, chat types.JID, key *waCommon.MessageKey) (string, error) {
+	if key.GetFromMe() {
+		return ownJID(id), nil
+	}
+	jid := chat // a DM: the partner
+	if p := key.GetParticipant(); p != "" {
+		var err error
+		if jid, err = types.ParseJID(p); err == nil {
+			jid, err = toPN(ctx, cli, jid, types.EmptyJID)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return jid.ToNonAD().String(), nil
+}
+
+func encodeOptionHashes(selected [][]byte) []string {
+	hashes := make([]string, 0, len(selected))
+	for _, b := range selected {
+		if len(b) > 0 {
+			hashes = append(hashes, hex.EncodeToString(b))
+		}
+	}
+	return hashes
+}
+
+func (m *Manager) recordPollVote(ctx context.Context, id string, cli waClient, rawEvt *events.Message, info types.MessageInfo, pu *waE2E.PollUpdateMessage) error {
+	ev := *rawEvt
+	ev.Message = unwrap(rawEvt.Message)
+	vote, err := cli.DecryptPollVote(ctx, &ev)
+	if err != nil {
+		log.Printf("whatsapp [%s]: poll_vote skipped id=%s target=%s: %v", id, info.ID, pu.GetPollCreationMessageKey().GetID(), err)
+		return nil
+	}
+	voter := info.Sender.ToNonAD().String()
+	if info.IsFromMe {
+		voter = ownJID(id)
+	}
+	pollID := pu.GetPollCreationMessageKey().GetID()
+	if pollID == "" {
+		return nil
+	}
+	v := store.PollVote{
+		ChatJID:      info.Chat.String(),
+		PollID:       pollID,
+		VoterJID:     voter,
+		OptionHashes: encodeOptionHashes(vote.GetSelectedOptions()),
+		TS:           cmp.Or(pu.GetSenderTimestampMS(), info.Timestamp.UnixMilli()),
+	}
+	return m.setPollVotes(id, v)
+}
+
+func (m *Manager) setPollVotes(id string, vs ...store.PollVote) error {
+	n, err := m.store.SetPollVotes(id, vs)
+	if err == nil && n > 0 {
+		for _, v := range vs {
+			m.emit(PollVoteEvent{AccountID: id, ChatJID: v.ChatJID, PollID: v.PollID})
+		}
+	}
+	return err
 }
 
 // isAuthor reports whether info's sender wrote the stored message target. Both sides are compared
@@ -708,11 +822,21 @@ func toPN(ctx context.Context, cli waClient, jid, alt types.JID) (types.JID, err
 func (m *Manager) ingestHistory(ctx context.Context, id string, cli waClient, h *events.HistorySync) error {
 	batch := make([]store.Message, 0, store.BatchSize)
 	var reactions []store.Reaction
+	var pollVotes []store.PollVote
 	var skipped int
 	var firstErr error
 	// add queues one archived message, flushing the batch when full. It returns the parsed info
 	// (nil when the message was skipped) and only store errors, which abort the sync.
 	add := func(chat types.JID, wm *waWeb.WebMessageInfo, unreadFrom int64) (*types.MessageInfo, error) {
+		if sysMsg, ok := m.stubSystemMessage(ctx, id, cli, chat, wm); ok {
+			batch = append(batch, sysMsg)
+			if len(batch) < store.BatchSize {
+				return nil, nil
+			}
+			err := m.store.InsertMessagesBatch(batch)
+			batch = batch[:0]
+			return nil, err
+		}
 		for _, r := range wm.GetReactions() {
 			hr, err := historyReaction(ctx, cli, id, chat, wm.GetKey().GetID(), r)
 			if err != nil {
@@ -721,6 +845,21 @@ func (m *Manager) ingestHistory(ctx context.Context, id string, cli waClient, h 
 				continue
 			}
 			reactions = append(reactions, hr)
+		}
+		for _, pu := range wm.GetPollUpdates() {
+			voter, err := historyKeySender(ctx, cli, id, chat, pu.GetPollUpdateMessageKey())
+			if err != nil {
+				skipped++
+				firstErr = cmp.Or(firstErr, err)
+				continue
+			}
+			pollVotes = append(pollVotes, store.PollVote{
+				ChatJID:      chat.String(),
+				PollID:       wm.GetKey().GetID(),
+				VoterJID:     voter,
+				OptionHashes: encodeOptionHashes(pu.GetVote().GetSelectedOptions()),
+				TS:           cmp.Or(pu.GetSenderTimestampMS(), pu.GetServerTimestampMS()),
+			})
 		}
 		evt, err := cli.ParseWebMessage(chat, wm)
 		if err == nil {
@@ -817,6 +956,9 @@ func (m *Manager) ingestHistory(ctx context.Context, id string, cli waClient, h 
 	if _, err := m.store.SetReactions(id, reactions); err != nil {
 		return err
 	}
+	if _, err := m.store.SetPollVotes(id, pollVotes); err != nil {
+		return err
+	}
 	if len(people) > 0 {
 		if err := m.upsertPeople(id, people); err != nil {
 			return err
@@ -870,18 +1012,8 @@ func toStoreMessage(id string, info types.MessageInfo, m *waE2E.Message) (msg st
 		SenderJID: info.Sender.ToNonAD().String(), Timestamp: info.Timestamp.Unix(),
 		Type: typ, Body: body, FromMe: info.IsFromMe, Status: store.StatusReceived,
 	}
+	msg.Mentions = mentionsOf(m)
 	if ci := contextInfo(m); ci != nil {
-		if mentioned := ci.GetMentionedJID(); len(mentioned) > 0 {
-			var valid []string
-			for _, j := range mentioned {
-				if j != "" {
-					valid = append(valid, j)
-				}
-			}
-			if len(valid) > 0 {
-				msg.Mentions = strings.Join(valid, " ")
-			}
-		}
 		if quoted := ci.GetStanzaID(); quoted != "" {
 			msg.QuotedID = quoted
 			// shortcut: a DM quote without a participant is credited to the chat partner, wrong for a
@@ -910,6 +1042,21 @@ func toStoreMessage(id string, info types.MessageInfo, m *waE2E.Message) (msg st
 	link := linkPreviewOf(m)
 	msg.LinkURL, msg.LinkTitle, msg.LinkDesc, msg.LinkThumb = link.URL, link.Title, link.Desc, link.Thumb
 	return msg, true, nil
+}
+
+// mentionsOf returns the space-separated mentioned JIDs carried by an unwrapped message.
+func mentionsOf(m *waE2E.Message) string {
+	ci := contextInfo(m)
+	if ci == nil {
+		return ""
+	}
+	var valid []string
+	for _, j := range ci.GetMentionedJID() {
+		if j != "" {
+			valid = append(valid, j)
+		}
+	}
+	return strings.Join(valid, " ")
 }
 
 // linkPreviewOf is the link preview an (unwrapped) message carries, its text sanitized; zero for none.
@@ -944,62 +1091,6 @@ func (m *Manager) creditQuote(ctx context.Context, cli waClient, msg *store.Mess
 	pn, err := toPN(ctx, cli, jid, types.EmptyJID)
 	msg.QuotedSender = pn.ToNonAD().String()
 	return err
-}
-
-// content classifies a message: its stored type and body and the media sub-message to keep. skip is
-// true for what is not chat content: protocol messages, bare sender-key distribution, reactions,
-// poll votes, pins and keep-in-chat markers.
-func content(m *waE2E.Message) (typ, body string, media proto.Message, skip bool) {
-	m = unwrap(m)
-	if m == nil {
-		return "", "", nil, true
-	}
-	if t, b, ok := described(m); ok {
-		return TypeText, cmp.Or(b, t), nil, false
-	}
-	switch {
-	case m.GetPtvMessage() != nil: // round video note
-		return TypeVideo, m.GetPtvMessage().GetCaption(), markVideoNote(m.GetPtvMessage()), false
-	case m.GetInstantImageMessage() != nil:
-		return TypeImage, m.GetInstantImageMessage().GetCaption(), m.GetInstantImageMessage(), false
-	case m.GetEncReactionMessage() != nil, m.GetEncEventResponseMessage() != nil, m.GetEncCommentMessage() != nil,
-		m.GetSecretEncryptedMessage() != nil, m.GetAlbumMessage() != nil, m.GetPollAddOptionMessage() != nil,
-		m.GetScheduledCallEditMessage() != nil, m.GetMessageHistoryBundle() != nil, m.GetMessageHistoryNotice() != nil,
-		m.GetStickerSyncRmrMessage() != nil:
-		return "signal", "", nil, true // encrypted votes/reactions, album headers, history notices: not chat content
-	}
-	switch {
-	case m.GetConversation() != "":
-		return TypeText, m.GetConversation(), nil, false
-	case m.GetExtendedTextMessage() != nil:
-		return TypeText, m.GetExtendedTextMessage().GetText(), nil, false
-	case m.GetImageMessage() != nil:
-		im := m.GetImageMessage()
-		return TypeImage, im.GetCaption(), im, pairedChild(im.GetContextInfo())
-	case m.GetVideoMessage() != nil:
-		v := m.GetVideoMessage()
-		return TypeVideo, v.GetCaption(), v, pairedChild(v.GetContextInfo())
-	case m.GetAudioMessage() != nil:
-		return TypeAudio, "", m.GetAudioMessage(), false
-	case m.GetDocumentMessage() != nil:
-		d := m.GetDocumentMessage()
-		return TypeDocument, cmp.Or(d.GetCaption(), d.GetFileName()), d, false
-	case m.GetStickerMessage() != nil:
-		return TypeSticker, "", m.GetStickerMessage(), false
-	case m.GetReactionMessage() != nil:
-		return "reaction", m.GetReactionMessage().GetText(), nil, true
-	case m.GetProtocolMessage() != nil:
-		return "protocol", m.GetProtocolMessage().GetType().String(), nil, true
-	case m.GetPollUpdateMessage() != nil:
-		return "poll_update", "", nil, true
-	case m.GetSenderKeyDistributionMessage() != nil:
-		return "sender_key", "", nil, true
-	case m.GetPinInChatMessage() != nil:
-		return "pin", "", nil, true
-	case m.GetKeepInChatMessage() != nil:
-		return "keep_in_chat", "", nil, true
-	}
-	return TypeUnsupported, "", nil, false
 }
 
 // pairedChild reports whether media is the second copy of a paired upload (an HD photo or video, a
@@ -1050,113 +1141,6 @@ func IsVideoNote(v *waE2E.VideoMessage) bool {
 	return found
 }
 
-// unwrap strips the FutureProofMessage wrappers whatsmeow leaves in place (quoted and edited
-// content, mentions, spoilers, album children, ...), returning the message they carry.
-func unwrap(m *waE2E.Message) *waE2E.Message {
-	for i := 0; m != nil && i < 8; i++ { // bounded: a forged wrapper chain must not spin
-		var inner *waE2E.Message
-		for _, w := range []*waE2E.FutureProofMessage{
-			m.GetEphemeralMessage(), m.GetViewOnceMessage(), m.GetViewOnceMessageV2(), m.GetViewOnceMessageV2Extension(),
-			m.GetDocumentWithCaptionMessage(), m.GetEditedMessage(), m.GetGroupMentionedMessage(), m.GetBotInvokeMessage(),
-			m.GetLottieStickerMessage(), m.GetStatusMentionMessage(), m.GetAssociatedChildMessage(),
-			m.GetGroupStatusMentionMessage(), m.GetGroupStatusMessage(), m.GetGroupStatusMessageV2(),
-			m.GetSpoilerMessage(), m.GetAudioStickerMessage(), m.GetPollCreationMessageV4(),
-			m.GetEventCoverImage(), m.GetPollCreationOptionImageMessage(),
-		} {
-			if inner = w.GetMessage(); inner != nil {
-				break
-			}
-		}
-		if inner == nil {
-			if inner = m.GetDeviceSentMessage().GetMessage(); inner == nil {
-				return m
-			}
-		}
-		m = inner
-	}
-	return m
-}
-
-// described labels message kinds the app shows as plain text: the label alone, or "label: detail".
-func described(m *waE2E.Message) (label, body string, ok bool) {
-	with := func(label, detail string) (string, string, bool) {
-		if detail == "" {
-			return label, "", true
-		}
-		return label, label + ": " + detail, true
-	}
-	poll := cmp.Or(m.GetPollCreationMessage(), m.GetPollCreationMessageV2(), m.GetPollCreationMessageV3(),
-		m.GetPollCreationMessageV5(), m.GetPollCreationMessageV6())
-	switch {
-	case m.GetLocationMessage() != nil:
-		l := m.GetLocationMessage()
-		return with("Location", cmp.Or(l.GetName(), l.GetAddress()))
-	case m.GetLiveLocationMessage() != nil:
-		return with("Live location", m.GetLiveLocationMessage().GetCaption())
-	case m.GetRequestLocationMessage() != nil:
-		return with("Location request", "")
-	case m.GetContactMessage() != nil:
-		return with("Contact", m.GetContactMessage().GetDisplayName())
-	case m.GetContactsArrayMessage() != nil:
-		c := m.GetContactsArrayMessage()
-		return with("Contacts", cmp.Or(c.GetDisplayName(), fmt.Sprint(len(c.GetContacts()))))
-	case poll != nil:
-		return with("Poll", poll.GetName())
-	case m.GetPollResultSnapshotMessage() != nil:
-		return with("Poll results", m.GetPollResultSnapshotMessage().GetName())
-	case m.GetPollResultSnapshotMessageV3() != nil:
-		return with("Poll results", m.GetPollResultSnapshotMessageV3().GetName())
-	case m.GetEventMessage() != nil:
-		return with("Event", m.GetEventMessage().GetName())
-	case m.GetCallLogMesssage() != nil:
-		if m.GetCallLogMesssage().GetIsVideo() {
-			return with("Video call", "")
-		}
-		return with("Voice call", "")
-	case m.GetBcallMessage() != nil:
-		return with("Call", "")
-	case m.GetScheduledCallCreationMessage() != nil:
-		return with("Scheduled call", m.GetScheduledCallCreationMessage().GetTitle())
-	case m.GetGroupInviteMessage() != nil:
-		return with("Group invite", m.GetGroupInviteMessage().GetGroupName())
-	case m.GetNewsletterAdminInviteMessage() != nil:
-		return with("Channel admin invite", m.GetNewsletterAdminInviteMessage().GetNewsletterName())
-	case m.GetStickerPackMessage() != nil:
-		return with("Sticker pack", m.GetStickerPackMessage().GetName())
-	case m.GetRequestPhoneNumberMessage() != nil:
-		return with("Phone number request", "")
-	case m.GetProductMessage() != nil:
-		return with("Product", m.GetProductMessage().GetProduct().GetTitle())
-	case m.GetOrderMessage() != nil:
-		return with("Order", m.GetOrderMessage().GetOrderTitle())
-	case m.GetSendPaymentMessage() != nil, m.GetRequestPaymentMessage() != nil, m.GetInvoiceMessage() != nil,
-		m.GetPaymentInviteMessage() != nil, m.GetPaymentReminderMessage() != nil, m.GetSplitPaymentMessage() != nil:
-		return with("Payment", "")
-	// business messages: their visible text, else a label
-	case m.GetButtonsMessage() != nil:
-		return "Message", m.GetButtonsMessage().GetContentText(), true
-	case m.GetTemplateMessage() != nil:
-		t := m.GetTemplateMessage()
-		return "Message", cmp.Or(t.GetHydratedTemplate().GetHydratedContentText(), t.GetHydratedFourRowTemplate().GetHydratedContentText()), true
-	case m.GetListMessage() != nil:
-		l := m.GetListMessage()
-		return "Message", cmp.Or(l.GetDescription(), l.GetTitle()), true
-	case m.GetInteractiveMessage() != nil:
-		return "Message", m.GetInteractiveMessage().GetBody().GetText(), true
-	case m.GetButtonsResponseMessage() != nil:
-		return "Reply", m.GetButtonsResponseMessage().GetSelectedDisplayText(), true
-	case m.GetTemplateButtonReplyMessage() != nil:
-		return "Reply", m.GetTemplateButtonReplyMessage().GetSelectedDisplayText(), true
-	case m.GetListResponseMessage() != nil:
-		return "Reply", m.GetListResponseMessage().GetTitle(), true
-	case m.GetInteractiveResponseMessage() != nil:
-		return "Reply", m.GetInteractiveResponseMessage().GetBody().GetText(), true
-	case m.GetHighlyStructuredMessage() != nil:
-		return "Message", "", true
-	}
-	return "", "", false
-}
-
 // logReceivedMessage logs all data received for an incoming WhatsApp message for debug purposes.
 func logReceivedMessage(accountID string, info types.MessageInfo, sender types.JID, pnJID string, m *waE2E.Message) {
 	typ, body, _, _ := content(m)
@@ -1174,28 +1158,6 @@ func logReceivedMessage(accountID string, info types.MessageInfo, sender types.J
 	}
 	log.Printf("whatsapp [%s]: message recv id=%s chat=%s sender=%s pn=%s push=%q from_me=%t ts=%d type=%s body=%q raw=%s",
 		accountID, info.ID, info.Chat, sender, pnJID, info.PushName, info.IsFromMe, ts, typ, body, raw)
-}
-
-// contextInfo is the context info (quote, disappearing timer, ...) of a message's content; nil when
-// it has none.
-func contextInfo(m *waE2E.Message) *waE2E.ContextInfo {
-	switch {
-	case m.GetExtendedTextMessage() != nil:
-		return m.GetExtendedTextMessage().GetContextInfo()
-	case m.GetImageMessage() != nil:
-		return m.GetImageMessage().GetContextInfo()
-	case m.GetVideoMessage() != nil:
-		return m.GetVideoMessage().GetContextInfo()
-	case m.GetAudioMessage() != nil:
-		return m.GetAudioMessage().GetContextInfo()
-	case m.GetDocumentMessage() != nil:
-		return m.GetDocumentMessage().GetContextInfo()
-	case m.GetStickerMessage() != nil:
-		return m.GetStickerMessage().GetContextInfo()
-	case m.GetPtvMessage() != nil:
-		return m.GetPtvMessage().GetContextInfo()
-	}
-	return nil
 }
 
 // contextOf returns the context info of an outgoing message's content, creating it; plain text
@@ -1273,6 +1235,10 @@ func quotedMessage(r *store.Message) *waE2E.Message {
 	case TypeSticker:
 		q.StickerMessage = &waE2E.StickerMessage{}
 		media = q.StickerMessage
+	case TypeContact, TypeGroupInvite, TypeLocation, TypeEvent, TypeProduct, TypeOrder:
+		if len(r.MediaMeta) > 0 && proto.Unmarshal(r.MediaMeta, q) == nil {
+			return q
+		}
 	}
 	if media == nil || len(r.MediaMeta) == 0 || proto.Unmarshal(r.MediaMeta, media) != nil {
 		return &waE2E.Message{Conversation: proto.String(r.Body)}
@@ -1295,4 +1261,101 @@ func receiptStatus(t types.ReceiptType) string {
 
 func isDM(chat types.JID) bool {
 	return chat.Server == types.DefaultUserServer || chat.Server == types.HiddenUserServer
+}
+
+func (m *Manager) contactDisplayName(ctx context.Context, id string, cli waClient, jid types.JID) string {
+	jid = jid.ToNonAD()
+	m.peopleMu.RLock()
+	p, ok := m.people[id+" "+jid.String()]
+	m.peopleMu.RUnlock()
+	if ok {
+		if name := cmp.Or(p.FullName, p.PushName); name != "" && !maskedName(name) {
+			return name
+		}
+	}
+	if full, err := cli.ContactName(ctx, jid); err == nil && full != "" && !maskedName(full) {
+		return full
+	}
+	return cmp.Or(jid.User, "this contact")
+}
+
+func (m *Manager) recordIdentityChange(ctx context.Context, id string, cli waClient, e *events.IdentityChange) error {
+	if e == nil || e.JID.IsEmpty() || e.JID.User == id {
+		return nil
+	}
+	chat, err := toPN(ctx, cli, e.JID, types.EmptyJID)
+	if err != nil {
+		return err
+	}
+	chat = chat.ToNonAD()
+	log.Printf("whatsapp [%s]: identity_change recv chat=%s implicit=%t", id, chat, e.Implicit)
+	ts := e.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	name := m.contactDisplayName(ctx, id, cli, chat)
+	return m.persist(store.Message{
+		AccountID: id,
+		ChatJID:   chat.String(),
+		ID:        fmt.Sprintf("sys_id_%d", ts.UnixNano()),
+		Type:      "system",
+		Body:      fmt.Sprintf("Your security code with %s changed. Click to learn more.", name),
+		Timestamp: ts.Unix(),
+		Status:    store.StatusRead,
+	})
+}
+
+func (m *Manager) stubSystemMessage(ctx context.Context, id string, cli waClient, chat types.JID, wm *waWeb.WebMessageInfo) (store.Message, bool) {
+	if wm == nil || wm.GetMessageStubType() == waWeb.WebMessageInfo_UNKNOWN {
+		return store.Message{}, false
+	}
+	target := chat.ToNonAD()
+	if target.Server == types.GroupServer {
+		raw := wm.GetParticipant()
+		if len(wm.GetMessageStubParameters()) > 0 {
+			raw = cmp.Or(wm.GetMessageStubParameters()[0], raw)
+		}
+		if pj, err := types.ParseJID(raw); err == nil && !pj.IsEmpty() {
+			if pn, err := toPN(ctx, cli, pj, types.EmptyJID); err == nil && !pn.IsEmpty() {
+				target = pn.ToNonAD()
+			}
+		}
+	}
+	name := m.contactDisplayName(ctx, id, cli, target)
+	var body string
+	switch wm.GetMessageStubType() {
+	case waWeb.WebMessageInfo_E2E_IDENTITY_CHANGED:
+		body = fmt.Sprintf("Your security code with %s changed. Click to learn more.", name)
+	case waWeb.WebMessageInfo_E2E_DEVICE_CHANGED:
+		body = fmt.Sprintf("%s changed their device or security code. Click to learn more.", name)
+	case waWeb.WebMessageInfo_E2E_IDENTITY_UNAVAILABLE:
+		body = fmt.Sprintf("Security code with %s is currently unavailable. Click to learn more.", name)
+	case waWeb.WebMessageInfo_E2E_ENCRYPTED, waWeb.WebMessageInfo_E2E_ENCRYPTED_NOW:
+		body = "Messages and calls are end-to-end encrypted. Click to learn more."
+	case waWeb.WebMessageInfo_IDENTITY_TRUST_MARKED:
+		body = fmt.Sprintf("You verified %s's security code. Click to learn more.", name)
+	case waWeb.WebMessageInfo_IDENTITY_TRUST_UNMARKED:
+		body = fmt.Sprintf("You removed verification for %s's security code. Click to learn more.", name)
+	case waWeb.WebMessageInfo_IDENTITY_TRUST_REVOKED:
+		body = fmt.Sprintf("Security verification with %s was revoked. Click to learn more.", name)
+	default:
+		return store.Message{}, false
+	}
+	ts := int64(wm.GetMessageTimestamp())
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	msgID := wm.GetKey().GetID()
+	if msgID == "" {
+		msgID = fmt.Sprintf("sys_stub_%d_%d", wm.GetMessageStubType(), ts)
+	}
+	return store.Message{
+		AccountID: id,
+		ChatJID:   chat.ToNonAD().String(),
+		ID:        msgID,
+		Type:      "system",
+		Body:      body,
+		Timestamp: ts,
+		Status:    store.StatusRead,
+	}, true
 }

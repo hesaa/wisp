@@ -98,3 +98,38 @@ func TestListChatsShowsANewerReaction(t *testing.T) {
 		t.Fatalf("removed reaction shown: %+v", c)
 	}
 }
+
+func TestPollVotesReplaceIgnoreOlderAndDeleteWithMessage(t *testing.T) {
+	db := openTest(t)
+	if err := db.InsertMessagesBatch(msgs(acct, "c", 1, false)); err != nil {
+		t.Fatal(err)
+	}
+	vote := func(voter string, hashes []string, ts int64) int64 {
+		t.Helper()
+		n, err := db.SetPollVotes(acct, []PollVote{{ChatJID: "c", PollID: "m0", VoterJID: voter, OptionHashes: hashes, TS: ts}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if vote("a@x", []string{"aa"}, 10) != 1 || vote("b@x", []string{"bb"}, 11) != 1 {
+		t.Fatal("initial votes not counted")
+	}
+	if vote("a@x", []string{"cc"}, 5) != 0 {
+		t.Fatal("older vote overwrote newer")
+	}
+	if vote("a@x", []string{"cc"}, 12) != 1 {
+		t.Fatal("newer vote did not replace older")
+	}
+	m, ok, err := db.GetMessage(acct, "c", "m0")
+	if err != nil || !ok || len(m.PollVotes) != 2 {
+		t.Fatalf("GetMessage PollVotes = %+v, ok=%v, err=%v", m.PollVotes, ok, err)
+	}
+	if deleted, err := db.DeleteMessage(acct, "c", "m0"); err != nil || !deleted {
+		t.Fatalf("DeleteMessage = %v, %v", deleted, err)
+	}
+	var count int
+	if err := db.sql.QueryRow(`SELECT COUNT(*) FROM poll_votes WHERE account_id = ? AND chat_jid = ? AND poll_id = ?`, acct, "c", "m0").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("orphan poll_votes count = %d, err=%v", count, err)
+	}
+}

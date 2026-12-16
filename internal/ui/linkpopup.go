@@ -3,7 +3,9 @@ package ui
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"unsafe"
 
 	"github.com/lxn/walk"
@@ -11,6 +13,7 @@ import (
 
 	"wa-go/internal/theme"
 	"wa-go/internal/ui/icons"
+	"wa-go/internal/whatsapp"
 )
 
 const (
@@ -53,6 +56,10 @@ const (
 	popupShowInFolder // the message popup's file actions, on its downloaded file
 	popupSaveAs
 	popupCopyFileName
+	popupJoinGroup // join a group from an invite message or chat.whatsapp.com link
+	popupOpenGroup // open a group chat
+	popupVotePoll  // toggle/cast vote for a poll option (raw = option name, jid = poll ID)
+	popupCopyCoords
 )
 
 type popupItem struct {
@@ -64,6 +71,7 @@ type popupItem struct {
 	raw      string
 	jid      string
 	display  string
+	exp      int64
 }
 
 // linkPopupModel holds the action items and keyboard state of the link/phone popup.
@@ -79,6 +87,17 @@ type linkPopupModel struct {
 }
 
 func newLinkPopupModel(url string) *linkPopupModel {
+	if _, isGroup := whatsapp.ExtractGroupInviteCode(url); isGroup {
+		return &linkPopupModel{
+			raw: url,
+			items: []popupItem{
+				{action: popupChecking, icon: icons.IconAdd, label: "Checking group...", disabled: true, url: url},
+				{action: popupOpenLink, icon: icons.IconExternal, label: "Open link", url: url},
+				{action: popupCopyLink, icon: icons.IconCopy, label: "Copy link", url: url},
+			},
+			cur: 1,
+		}
+	}
 	return &linkPopupModel{
 		raw: url,
 		items: []popupItem{
@@ -87,6 +106,318 @@ func newLinkPopupModel(url string) *linkPopupModel {
 		},
 		cur: 0,
 	}
+}
+
+func (m *linkPopupModel) applyLinkGroupPreview(code string, p whatsapp.GroupPreview, err error) bool {
+	if m.closed {
+		return false
+	}
+	if err != nil {
+		m.items = slices.DeleteFunc(m.items, func(it popupItem) bool { return it.action == popupChecking })
+		m.cur = m.firstEnabled()
+		return true
+	}
+	label := "Join " + cmp.Or(p.Name, "group")
+	if p.MemberCount > 0 {
+		label = fmt.Sprintf("Join %s (%d)", cmp.Or(p.Name, "group"), p.MemberCount)
+	}
+	join := popupItem{
+		action:  popupJoinGroup,
+		icon:    icons.IconAdd,
+		label:   label,
+		raw:     code,
+		jid:     p.JID,
+		display: p.Name,
+	}
+	if len(m.items) > 0 && m.items[0].action == popupChecking {
+		m.items[0] = join
+	} else {
+		m.items = slices.Insert(m.items, 0, join)
+	}
+	if !m.moved {
+		m.cur = 0
+	}
+	return true
+}
+
+func newContactPopupModel(entries []whatsapp.ContactEntry) (*linkPopupModel, []string) {
+	m := &linkPopupModel{}
+	var phones []string
+	for _, e := range entries {
+		for _, p := range e.Phones {
+			phones = append(phones, p)
+			m.items = append(m.items,
+				popupItem{action: popupChecking, icon: icons.IconChat, label: "Checking " + p + "...", disabled: true, raw: p, display: e.DisplayName},
+				popupItem{action: popupCopyPhone, icon: icons.IconCopy, label: "Copy " + p, raw: p},
+			)
+		}
+	}
+	if len(m.items) == 0 {
+		m.items = []popupItem{{action: popupInfo, icon: icons.IconChat, label: "No phone number in contact", disabled: true}}
+	}
+	m.cur = m.firstEnabled()
+	return m, phones
+}
+
+func (m *linkPopupModel) applyContactPhoneCheck(raw string, registered bool, display, jid string) bool {
+	if m.closed {
+		return false
+	}
+	changed := false
+	for i := 0; i < len(m.items); i++ {
+		it := m.items[i]
+		if it.action != popupChecking || it.raw != raw {
+			continue
+		}
+		changed = true
+		if registered && jid != "" {
+			disp := cmp.Or(display, it.display, raw)
+			m.items[i] = popupItem{
+				action:  popupChatWith,
+				icon:    icons.IconChat,
+				label:   "Chat with " + disp,
+				raw:     raw,
+				jid:     jid,
+				display: disp,
+			}
+		} else {
+			m.items = slices.Delete(m.items, i, i+1)
+			i--
+		}
+	}
+	if changed && (!m.moved || m.cur < 0 || m.cur >= len(m.items) || m.items[m.cur].disabled) {
+		m.cur = m.firstEnabled()
+	}
+	return changed
+}
+
+func newGroupInvitePopupModel(groupJID, inviterJID, code, name string, exp int64) *linkPopupModel {
+	joinLabel := "Join " + cmp.Or(name, "group")
+	return &linkPopupModel{
+		raw: code,
+		items: []popupItem{
+			{action: popupChecking, icon: icons.IconChat, label: "Checking invite...", disabled: true},
+			{action: popupJoinGroup, icon: icons.IconAdd, label: joinLabel, raw: code, jid: groupJID, url: inviterJID, display: name, exp: exp},
+		},
+		cur: 1,
+	}
+}
+
+func (m *linkPopupModel) applyGroupInvitePreview(p whatsapp.GroupPreview, err error) bool {
+	if m.closed {
+		return false
+	}
+	if len(m.items) == 0 || m.items[0].action != popupChecking {
+		return false
+	}
+	if err != nil {
+		m.items[0] = popupItem{action: popupInfo, icon: icons.IconClose, label: "Invite expired or unavailable", disabled: true}
+		for i := range m.items {
+			if m.items[i].action == popupJoinGroup {
+				m.items[i].disabled = true
+			}
+		}
+		m.cur = m.firstEnabled()
+		return true
+	}
+	info := cmp.Or(p.Name, "Group")
+	if p.MemberCount > 0 {
+		info = fmt.Sprintf("%s · %d members", info, p.MemberCount)
+	}
+	m.items[0] = popupItem{action: popupInfo, icon: icons.IconChat, label: info, disabled: true}
+	for i := range m.items {
+		if m.items[i].action == popupJoinGroup {
+			if p.Name != "" {
+				m.items[i].label = "Join " + p.Name
+				m.items[i].display = p.Name
+			}
+			if p.JID != "" {
+				m.items[i].jid = p.JID
+			}
+		}
+	}
+	return true
+}
+
+func newLocationPopupModel(lat, lon float64, url string) *linkPopupModel {
+	var items []popupItem
+	if url != "" {
+		items = append(items,
+			popupItem{action: popupOpenLink, icon: icons.IconExternal, label: "Open in Maps", url: url},
+			popupItem{action: popupCopyLink, icon: icons.IconCopy, label: "Copy Maps link", url: url},
+		)
+	}
+	if lat != 0 || lon != 0 {
+		coords := fmt.Sprintf("%.6f, %.6f", lat, lon)
+		items = append(items, popupItem{
+			action: popupCopyCoords,
+			icon:   icons.IconCopy,
+			label:  fmt.Sprintf("Copy coordinates (%.5f, %.5f)", lat, lon),
+			raw:    coords,
+		})
+	}
+	if len(items) == 0 {
+		items = append(items, popupItem{action: popupInfo, icon: icons.IconExternal, label: "No location coordinates", disabled: true})
+	}
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newPollPopupModel(pollID, question string, selectable int, tallies []whatsapp.PollOptionTally) *linkPopupModel {
+	mode := "Select one or more"
+	if selectable == 1 {
+		mode = "Select one"
+	}
+	items := []popupItem{{
+		action:   popupInfo,
+		icon:     icons.IconSelectAll,
+		label:    cmp.Or(question, "Poll") + " · " + mode,
+		disabled: true,
+	}}
+	for _, t := range tallies {
+		var ic icons.Icon
+		if t.Voted {
+			ic = icons.IconCheck
+		}
+		label := t.Name
+		if t.Count > 0 {
+			label = fmt.Sprintf("%s (%d)", t.Name, t.Count)
+		}
+		items = append(items, popupItem{
+			action: popupVotePoll,
+			icon:   ic,
+			label:  label,
+			raw:    t.Name,
+			jid:    pollID,
+		})
+	}
+	_ = selectable
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newEventPopupModel(joinURL, summary string) *linkPopupModel {
+	var items []popupItem
+	if joinURL != "" {
+		items = append(items,
+			popupItem{action: popupOpenLink, icon: icons.IconExternal, label: "Open call link", url: joinURL},
+			popupItem{action: popupCopyLink, icon: icons.IconCopy, label: "Copy call link", url: joinURL},
+		)
+	}
+	if summary != "" {
+		items = append(items, popupItem{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy event details", raw: summary})
+	}
+	if len(items) == 0 {
+		items = append(items, popupItem{action: popupInfo, icon: icons.IconCalendar, label: "No event links", disabled: true})
+	}
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newProductPopupModel(rawURL, summary string) *linkPopupModel {
+	var items []popupItem
+	if rawURL != "" {
+		items = append(items,
+			popupItem{action: popupOpenLink, icon: icons.IconExternal, label: "Open product link", url: rawURL},
+			popupItem{action: popupCopyLink, icon: icons.IconCopy, label: "Copy product link", url: rawURL},
+		)
+	}
+	if summary != "" {
+		items = append(items, popupItem{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy product details", raw: summary})
+	}
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newOrderPopupModel(summary string) *linkPopupModel {
+	items := []popupItem{{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy order details", raw: cmp.Or(summary, "Order")}}
+	m := &linkPopupModel{items: items}
+	m.cur = 0
+	return m
+}
+
+func isSecuritySystemNotice(body string) bool {
+	return strings.Contains(body, "Click to learn more.")
+}
+
+func newSecurityInfoPopupModel(body string) *linkPopupModel {
+	var items []popupItem
+	low := strings.ToLower(body)
+	switch {
+	case strings.Contains(low, "end-to-end encrypted") || strings.Contains(low, "verified"):
+		items = []popupItem{
+			{action: popupInfo, icon: icons.IconChat, label: "End-to-end encrypted chat", disabled: true},
+			{action: popupInfo, label: "Messages stay between participants", disabled: true},
+			{action: popupInfo, label: "Verify code on phone: Encryption", disabled: true},
+		}
+	default:
+		items = []popupItem{
+			{action: popupInfo, icon: icons.IconChat, label: "Security code updated on WhatsApp", disabled: true},
+			{action: popupInfo, label: "Reinstall, new phone, or linked device", disabled: true},
+			{action: popupInfo, label: "Verify in Contact Info > Encryption", disabled: true},
+		}
+	}
+	items = append(items, popupItem{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy notice", raw: body})
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newListMenuPopupModel(rich whatsapp.RichTextDetails) *linkPopupModel {
+	items := []popupItem{{
+		action:   popupInfo,
+		icon:     icons.IconSelectAll,
+		label:    cmp.Or(rich.ListTitle, "Options"),
+		disabled: true,
+	}}
+	for _, sec := range rich.ListSections {
+		if sec.Title != "" {
+			items = append(items, popupItem{action: popupInfo, label: sec.Title, disabled: true})
+		}
+		for _, row := range sec.Rows {
+			lbl := row[0]
+			if row[1] != "" {
+				lbl += " — " + row[1]
+			}
+			items = append(items, popupItem{
+				action: popupCopyCoords,
+				icon:   icons.IconCheck,
+				label:  lbl,
+				raw:    row[0],
+			})
+		}
+	}
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newQuickReplyPopupModel(label, choice string) *linkPopupModel {
+	items := []popupItem{
+		{action: popupInfo, icon: icons.IconReply, label: "Quick reply: " + label, disabled: true},
+		{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy \"" + choice + "\"", raw: choice},
+	}
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
+}
+
+func newRichInfoPopupModel(title, sub, payload string) *linkPopupModel {
+	var items []popupItem
+	if title != "" {
+		items = append(items, popupItem{action: popupInfo, icon: icons.IconChat, label: title, disabled: true})
+	}
+	if sub != "" {
+		items = append(items, popupItem{action: popupInfo, label: sub, disabled: true})
+	}
+	items = append(items, popupItem{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy details", raw: cmp.Or(payload, title, "Details")})
+	m := &linkPopupModel{items: items}
+	m.cur = m.firstEnabled()
+	return m
 }
 
 func newPhonePopupModel(raw string) *linkPopupModel {
@@ -360,11 +691,8 @@ func placePopupAtPoint(pt walk.Point, size walk.Size, work walk.Rectangle) walk.
 	return r
 }
 
-func (lp *linkPopup) updatePhoneCheck(registered bool, display, jid string) {
+func (lp *linkPopup) refresh() {
 	if lp == nil || lp.model == nil || lp.model.closed || lp.dlg == nil || lp.dlg.IsDisposed() {
-		return
-	}
-	if !lp.model.applyPhoneCheck(registered, display, jid) {
 		return
 	}
 	w, h := lp.logicalSize()
@@ -384,6 +712,46 @@ func (lp *linkPopup) updatePhoneCheck(registered bool, display, jid string) {
 			announce(lp.list, "Actions", lp.model.items[lp.model.cur].label)
 		}
 	}
+}
+
+func (lp *linkPopup) updatePhoneCheck(registered bool, display, jid string) {
+	if lp == nil || lp.model == nil || lp.model.closed || lp.dlg == nil || lp.dlg.IsDisposed() {
+		return
+	}
+	if !lp.model.applyPhoneCheck(registered, display, jid) {
+		return
+	}
+	lp.refresh()
+}
+
+func (lp *linkPopup) updateContactPhoneCheck(raw string, registered bool, display, jid string) {
+	if lp == nil || lp.model == nil || lp.model.closed || lp.dlg == nil || lp.dlg.IsDisposed() {
+		return
+	}
+	if !lp.model.applyContactPhoneCheck(raw, registered, display, jid) {
+		return
+	}
+	lp.refresh()
+}
+
+func (lp *linkPopup) updateGroupInvitePreview(p whatsapp.GroupPreview, err error) {
+	if lp == nil || lp.model == nil || lp.model.closed || lp.dlg == nil || lp.dlg.IsDisposed() {
+		return
+	}
+	if !lp.model.applyGroupInvitePreview(p, err) {
+		return
+	}
+	lp.refresh()
+}
+
+func (lp *linkPopup) updateLinkGroupPreview(code string, p whatsapp.GroupPreview, err error) {
+	if lp == nil || lp.model == nil || lp.model.closed || lp.dlg == nil || lp.dlg.IsDisposed() {
+		return
+	}
+	if !lp.model.applyLinkGroupPreview(code, p, err) {
+		return
+	}
+	lp.refresh()
 }
 
 func (lp *linkPopup) rowAt(y int) int {

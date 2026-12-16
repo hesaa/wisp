@@ -40,6 +40,8 @@ func (a *App) handle(evt any) {
 	case whatsapp.ReactionEvent:
 		a.reload(chatRef{e.AccountID, e.ChatJID}, []string{e.ID})
 		a.reloadList(e.AccountID) // the list shows the newest reaction
+	case whatsapp.PollVoteEvent:
+		a.reload(chatRef{e.AccountID, e.ChatJID}, []string{e.PollID})
 	case whatsapp.ChatNamedEvent:
 		a.chat.Rename(e.AccountID, e.ChatJID, e.Name)
 	case whatsapp.PeopleEvent:

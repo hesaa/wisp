@@ -81,6 +81,8 @@ type (
 	DeletedEvent struct{ AccountID, ChatJID, ID string }
 	// ReactionEvent: someone's reaction to message ID in ChatJID changed; reload it (it may not be stored).
 	ReactionEvent struct{ AccountID, ChatJID, ID string }
+	// PollVoteEvent: someone's vote on poll PollID in ChatJID changed; reload it.
+	PollVoteEvent struct{ AccountID, ChatJID, PollID string }
 	// HistorySyncEvent: a history-sync blob was stored; reload the account's chat list.
 	HistorySyncEvent struct{ AccountID string }
 	// ConnectionEvent: the account's connection state changed (State* constants).
@@ -118,6 +120,14 @@ type GroupDetails struct {
 	Members     []Member
 }
 
+// GroupPreview describes a group reachable from an invite message or chat.whatsapp.com link.
+type GroupPreview struct {
+	JID         string
+	Name        string
+	Topic       string
+	MemberCount int
+}
+
 // LinkPreview carries link preview metadata attached to an outgoing text message.
 type LinkPreview struct {
 	MatchedText, CanonicalURL, Title, Description string
@@ -143,8 +153,9 @@ type msgStore interface {
 	ChatExpiration(accountID, chatJID string) (int64, error)
 	UpdateMessageStatus(accountID, chatJID string, ids []string, status string) error
 	MarkChatReadUntil(accountID, chatJID string, until int64) error
-	ReviseMessage(accountID, chatJID, id, msgType, body string, link store.LinkPreview) (bool, error)
+	ReviseMessage(accountID, chatJID, id, msgType, body, mentions string, link store.LinkPreview) (bool, error)
 	SetReactions(accountID string, rs []store.Reaction) (int64, error)
+	SetPollVotes(accountID string, vs []store.PollVote) (int64, error)
 	MessageSender(accountID, chatJID, id string) (string, error)
 	SetMediaPath(accountID, chatJID, id, path string) error
 	UpsertPeople(accountID string, people []store.Person) error
@@ -420,7 +431,7 @@ func (m *Manager) Revoke(ctx context.Context, msg store.Message) error {
 	}}); err != nil {
 		return err
 	}
-	changed, err := m.store.ReviseMessage(msg.AccountID, msg.ChatJID, msg.ID, TypeRevoked, revokedBody, store.LinkPreview{})
+	changed, err := m.store.ReviseMessage(msg.AccountID, msg.ChatJID, msg.ID, TypeRevoked, revokedBody, "", store.LinkPreview{})
 	if err == nil && changed {
 		m.emit(RevisedEvent{AccountID: msg.AccountID, ChatJID: msg.ChatJID, ID: msg.ID})
 	}
@@ -502,7 +513,7 @@ func (m *Manager) Edit(ctx context.Context, msg store.Message, text string) erro
 	}}}); err != nil {
 		return err
 	}
-	changed, err := m.store.ReviseMessage(msg.AccountID, msg.ChatJID, msg.ID, "", text, store.LinkPreview{})
+	changed, err := m.store.ReviseMessage(msg.AccountID, msg.ChatJID, msg.ID, "", text, "", store.LinkPreview{})
 	if err == nil && changed {
 		m.emit(RevisedEvent{AccountID: msg.AccountID, ChatJID: msg.ChatJID, ID: msg.ID})
 	}
@@ -518,7 +529,7 @@ func Forwardable(msg store.Message) bool {
 	switch msg.Type {
 	case TypeText:
 		return true
-	case TypeImage, TypeVideo, TypeAudio, TypeDocument, TypeSticker:
+	case TypeImage, TypeVideo, TypeAudio, TypeDocument, TypeSticker, TypeContact, TypeGroupInvite, TypeLocation, TypeEvent, TypeProduct, TypeOrder:
 		return len(msg.MediaMeta) > 0
 	}
 	return false
@@ -1181,6 +1192,163 @@ func (m *Manager) MarkRead(ctx context.Context, msgs []store.Message, selfOnly b
 		}
 	}
 	return nil
+}
+
+// VotePoll casts (or updates) account's vote on poll with the selected optionNames.
+func (m *Manager) VotePoll(ctx context.Context, poll store.Message, optionNames []string) error {
+	cli, err := m.client(poll.AccountID)
+	if err != nil {
+		return err
+	}
+	wireChat, err := types.ParseJID(cmp.Or(poll.WireChatJID, poll.ChatJID))
+	if err != nil {
+		return err
+	}
+	wireSenderStr := cmp.Or(poll.WireSenderJID, poll.SenderJID)
+	if poll.FromMe && wireSenderStr == "" {
+		wireSenderStr = ownJID(poll.AccountID)
+	}
+	wireSender, err := types.ParseJID(wireSenderStr)
+	if err != nil {
+		return err
+	}
+	pollInfo := types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     wireChat,
+			Sender:   wireSender,
+			IsFromMe: poll.FromMe,
+			IsGroup:  wireChat.Server == types.GroupServer,
+		},
+		ID: poll.ID,
+	}
+	msg, err := cli.BuildPollVote(ctx, &pollInfo, optionNames)
+	if err != nil {
+		return err
+	}
+	if _, err := cli.SendMessage(ctx, wireChat, msg); err != nil {
+		return err
+	}
+	hashes := encodeOptionHashes(whatsmeow.HashPollOptions(optionNames))
+	return m.setPollVotes(poll.AccountID, store.PollVote{
+		ChatJID:      poll.ChatJID,
+		PollID:       poll.ID,
+		VoterJID:     ownJID(poll.AccountID),
+		OptionHashes: hashes,
+		TS:           time.Now().UnixMilli(),
+	})
+}
+
+func toGroupPreview(gi *types.GroupInfo) GroupPreview {
+	if gi == nil {
+		return GroupPreview{}
+	}
+	n := gi.ParticipantCount
+	if n == 0 {
+		n = len(gi.Participants)
+	}
+	return GroupPreview{
+		JID:         gi.JID.String(),
+		Name:        gi.Name,
+		Topic:       gi.Topic,
+		MemberCount: n,
+	}
+}
+
+// ExtractGroupInviteCode returns the invite code from a chat.whatsapp.com URL, if raw is one.
+func ExtractGroupInviteCode(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Hostname(), "chat.whatsapp.com") {
+		return "", false
+	}
+	path := strings.Trim(u.Path, "/")
+	path = strings.TrimPrefix(path, "invite/")
+	code, _, _ := strings.Cut(path, "/")
+	if code == "" {
+		return "", false
+	}
+	return code, true
+}
+
+// PreviewGroupInvite fetches metadata for a GroupInviteMessage without joining.
+func (m *Manager) PreviewGroupInvite(ctx context.Context, accountID, groupJID, inviterJID, code string, exp int64) (GroupPreview, error) {
+	cli, err := m.client(accountID)
+	if err != nil {
+		return GroupPreview{}, err
+	}
+	g, err := types.ParseJID(groupJID)
+	if err != nil {
+		return GroupPreview{}, err
+	}
+	inv, err := types.ParseJID(inviterJID)
+	if err != nil {
+		return GroupPreview{}, err
+	}
+	gi, err := cli.GetGroupInfoFromInvite(ctx, g, inv, code, exp)
+	if err != nil {
+		return GroupPreview{}, err
+	}
+	return toGroupPreview(gi), nil
+}
+
+// JoinGroupInvite accepts a GroupInviteMessage and records the group chat locally.
+func (m *Manager) JoinGroupInvite(ctx context.Context, accountID, groupJID, inviterJID, code string, exp int64, name string) (string, error) {
+	cli, err := m.client(accountID)
+	if err != nil {
+		return "", err
+	}
+	g, err := types.ParseJID(groupJID)
+	if err != nil {
+		return "", err
+	}
+	inv, err := types.ParseJID(inviterJID)
+	if err != nil {
+		return "", err
+	}
+	if err := cli.JoinGroupWithInvite(ctx, g, inv, code, exp); err != nil {
+		return "", err
+	}
+	_ = m.store.UpsertChat(accountID, g.String(), name, time.Now().Unix())
+	if name != "" {
+		m.emit(ChatNamedEvent{AccountID: accountID, ChatJID: g.String(), Name: name})
+	}
+	m.emit(HistorySyncEvent{AccountID: accountID})
+	return g.String(), nil
+}
+
+// PreviewGroupLink fetches metadata for a chat.whatsapp.com invite code without joining.
+func (m *Manager) PreviewGroupLink(ctx context.Context, accountID, code string) (GroupPreview, error) {
+	cli, err := m.client(accountID)
+	if err != nil {
+		return GroupPreview{}, err
+	}
+	gi, err := cli.GetGroupInfoFromLink(ctx, code)
+	if err != nil {
+		return GroupPreview{}, err
+	}
+	return toGroupPreview(gi), nil
+}
+
+// JoinGroupLink joins a group by its chat.whatsapp.com invite code and records the group chat locally.
+func (m *Manager) JoinGroupLink(ctx context.Context, accountID, code, name string) (string, error) {
+	cli, err := m.client(accountID)
+	if err != nil {
+		return "", err
+	}
+	g, err := cli.JoinGroupWithLink(ctx, code)
+	if err != nil {
+		return "", err
+	}
+	if name == "" {
+		if gi, err := cli.GetGroupInfo(ctx, g); err == nil && gi != nil {
+			name = gi.Name
+		}
+	}
+	_ = m.store.UpsertChat(accountID, g.String(), name, time.Now().Unix())
+	if name != "" {
+		m.emit(ChatNamedEvent{AccountID: accountID, ChatJID: g.String(), Name: name})
+	}
+	m.emit(HistorySyncEvent{AccountID: accountID})
+	return g.String(), nil
 }
 
 // Logout unlinks accountID from its phone, deletes its session and unregisters it.

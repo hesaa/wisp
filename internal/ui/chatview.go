@@ -23,15 +23,18 @@ import (
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp" // sticker files, in the media view
 	"golang.org/x/sys/windows"
+	"google.golang.org/protobuf/proto"
 
 	"wa-go/internal/linkify"
 	"wa-go/internal/media"
 	"wa-go/internal/store"
 	"wa-go/internal/theme"
 	"wa-go/internal/ui/icons"
+	"wa-go/internal/whatsapp"
 )
 
 const (
@@ -133,8 +136,13 @@ type ChatView struct {
 	onOpenLink        func(url string)
 	onShowInFolder    func(path string)
 	onCancelMedia     func(store.Message)
-	onCheckPhone      func(raw string, done func(registered bool, display, jid string))
-	onOpenPhoneChat   func(jid, display string)
+	onCheckPhone         func(raw string, done func(registered bool, display, jid string))
+	onOpenPhoneChat      func(jid, display string)
+	onPreviewGroupInvite func(groupJID, inviterJID, code string, exp int64, done func(whatsapp.GroupPreview, error))
+	onJoinGroupInvite    func(groupJID, inviterJID, code string, exp int64, name string)
+	onPreviewGroupLink   func(code string, done func(whatsapp.GroupPreview, error))
+	onJoinGroupLink      func(code, name string)
+	onVotePoll           func(m store.Message, optionNames []string)
 }
 
 func (v *ChatView) OnOpenInfo(fn func()) {
@@ -401,6 +409,22 @@ func (v *ChatView) OnCheckPhone(fn func(raw string, done func(registered bool, d
 
 // OnOpenPhoneChat sets the handler called when the user chooses Chat with <number>.
 func (v *ChatView) OnOpenPhoneChat(fn func(jid, display string)) { v.onOpenPhoneChat = fn }
+
+func (v *ChatView) OnPreviewGroupInvite(fn func(groupJID, inviterJID, code string, exp int64, done func(whatsapp.GroupPreview, error))) {
+	v.onPreviewGroupInvite = fn
+}
+
+func (v *ChatView) OnJoinGroupInvite(fn func(groupJID, inviterJID, code string, exp int64, name string)) {
+	v.onJoinGroupInvite = fn
+}
+
+func (v *ChatView) OnPreviewGroupLink(fn func(code string, done func(whatsapp.GroupPreview, error))) {
+	v.onPreviewGroupLink = fn
+}
+
+func (v *ChatView) OnJoinGroupLink(fn func(code, name string)) { v.onJoinGroupLink = fn }
+
+func (v *ChatView) OnVotePoll(fn func(m store.Message, optionNames []string)) { v.onVotePoll = fn }
 
 // SetLinkPreviews turns link preview cards and on-sight preview requests on or off.
 func (v *ChatView) SetLinkPreviews(enabled bool) {
@@ -1302,9 +1326,33 @@ func (v *ChatView) mouseDown(x, y int, b walk.MouseButton) {
 	}
 	v.lastClickID, v.lastClickAt, v.clicks = m.ID, now, n
 	bub := v.lay.cache[m.ID]
+	if bub.kind == kindSystem && isSecuritySystemNotice(m.Body) && n == 1 && mods == 0 {
+		v.setSel(textMark{}, textMark{})
+		v.openSecurityPopup(m)
+		return
+	}
+	if n == 1 && mods == 0 {
+		ry := y - v.screenY(i)
+		for _, act := range bub.actions {
+			if in(act.rect, x, ry) {
+				v.setSel(textMark{}, textMark{})
+				v.runBubbleAction(m, bub.info, act, walk.Point{X: x, Y: y})
+				return
+			}
+		}
+		for _, pr := range bub.pollRows {
+			if in(pr.rect, x, ry) {
+				v.setSel(textMark{}, textMark{})
+				v.openActionCardPopup(m)
+				return
+			}
+		}
+	}
 	if in(bub.quotedBox, x, y-v.screenY(i)) {
 		v.setSel(textMark{}, textMark{})
-		v.jumpToMessage(m.QuotedID)
+		if m.QuotedID != "" {
+			v.jumpToMessage(m.QuotedID)
+		}
 		return
 	}
 	if n == 1 && mods == 0 && in(bub.linkCard, x, y-v.screenY(i)) && bub.linkTargetURL != "" {
@@ -1378,8 +1426,17 @@ func (v *ChatView) cancelClick(i, x, y, n int, mods walk.Modifiers) bool {
 // message, as Enter does. On the picture or card of a photo, sticker or video the first plain press
 // does (not one ending a drag), and the second of a double-click must not open it again; elsewhere,
 // and for documents and audio, the double-click does. Picks and text keep their own gestures.
+func isActionCard(typ string) bool {
+	return typ == "contact" || typ == "group_invite" || typ == "location" || typ == "poll" ||
+		typ == "call" || typ == "event" || typ == "product" || typ == "order"
+}
+
+func isClickableCard(typ string) bool {
+	return isActionCard(typ) && typ != "call"
+}
+
 func clickOpens(typ string, b bubble, x, y, n int, mods walk.Modifiers, dragged bool) bool {
-	if (typ == "image" || typ == "sticker" || typ == "video") && (in(b.thumb, x, y) || in(b.card, x, y)) {
+	if (typ == "image" || typ == "sticker" || typ == "video" || isClickableCard(typ)) && (in(b.thumb, x, y) || in(b.card, x, y)) {
 		return n == 1 && mods == 0 && !dragged
 	}
 	return n == 2
@@ -1492,7 +1549,14 @@ func (v *ChatView) showSpanPopup(target spanTarget, screenPt walk.Point) {
 		model = newPhonePopupModel(target.raw)
 	}
 	it, ok := v.runPopup(model, screenPt, func(lp *linkPopup) {
-		if target.kind != linkify.SpanPhone {
+		if target.kind == linkify.SpanURL {
+			if code, ok := whatsapp.ExtractGroupInviteCode(target.raw); ok && v.onPreviewGroupLink != nil {
+				v.onPreviewGroupLink(code, func(p whatsapp.GroupPreview, err error) {
+					runOnUI(v.canvas, func() {
+						lp.updateLinkGroupPreview(code, p, err)
+					})
+				})
+			}
 			return
 		}
 		if v.onCheckPhone != nil {
@@ -1544,8 +1608,12 @@ func (v *ChatView) spanAction(it popupItem) {
 		if v.onOpenPhoneChat != nil {
 			v.onOpenPhoneChat(it.jid, it.display)
 		}
-	case popupCopyPhone:
+	case popupCopyPhone, popupCopyCoords:
 		v.toClipboard(it.raw)
+	case popupJoinGroup:
+		if v.onJoinGroupLink != nil && it.raw != "" {
+			v.onJoinGroupLink(it.raw, it.display)
+		}
 	}
 }
 
@@ -1772,6 +1840,9 @@ func messagePopupModel(m store.Message, b bubble, sender func(jid string) string
 		pm.items = append(pm.items, popupItem{action: popupPhoneActions, icon: icons.IconChat, label: "Phone actions: " + ph, raw: ph},
 			popupItem{action: popupCopyPhone, icon: icons.IconCopy, label: "Copy " + ph, raw: ph})
 	}
+	for _, code := range extractCodeTokens(m.Body) {
+		pm.items = append(pm.items, popupItem{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy " + code, raw: code})
+	}
 	if b.kind != kindSystem {
 		pm.items = append(pm.items, popupItem{action: popupDeleteForMe, icon: icons.IconTrash, label: "Delete for me"})
 	}
@@ -1815,6 +1886,30 @@ func messageLinkPhoneSpans(b bubble) (urls, phones []string) {
 	return urls, phones
 }
 
+// extractCodeTokens returns up to maxItems short unique backtick code spans (e.g. OTPs) from body.
+func extractCodeTokens(body string) []string {
+	const maxItems = 5
+	var out []string
+	for len(out) < maxItems {
+		lo := strings.IndexByte(body, '`')
+		if lo < 0 {
+			break
+		}
+		rest := body[lo+1:]
+		hi := strings.IndexByte(rest, '`')
+		if hi < 0 {
+			break
+		}
+		tok := strings.TrimSpace(rest[:hi])
+		body = rest[hi+1:]
+		if tok == "" || strings.ContainsAny(tok, "\r\n") || len([]rune(tok)) > 32 || slices.Contains(out, tok) {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
 func shortMenuLabel(s string, maxRunes int) string {
 	r := []rune(s)
 	if len(r) <= maxRunes {
@@ -1843,7 +1938,7 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 		revocable: v.revocable != nil && v.revocable(m),
 		editable:  v.onEdit != nil && v.editable(m) && len(v.picked) <= 1,
 		forward:   len(fwd),
-		file:      v.onShowInFolder != nil && !needsDownload(m),
+		file:      v.onShowInFolder != nil && !isActionCard(m.Type) && !needsDownload(m),
 	}
 	it, ok := v.runPopup(messagePopupModel(m, v.lay.cache[m.ID], v.lay.sender, acts), pt, nil)
 	if !ok {
@@ -1964,8 +2059,23 @@ func (v *ChatView) flash(s string) {
 // activate acts on a media message: opens it when open (OnOpenMedia decides about the download),
 // else asks for its download when it has none.
 func (v *ChatView) activate(m store.Message, open bool) {
+	b := v.lay.cache[m.ID]
 	switch {
-	case v.lay.cache[m.ID].kind == kindText:
+	case b.kind == kindSystem:
+		if open && isSecuritySystemNotice(m.Body) {
+			v.openSecurityPopup(m)
+		}
+	case b.kind == kindText:
+	case isClickableCard(m.Type):
+		if open {
+			v.openActionCardPopup(m)
+		}
+	case b.info.rich != nil:
+		if open && len(b.actions) > 0 {
+			act := b.actions[0]
+			v.runBubbleAction(m, b.info, act, walk.Point{X: act.rect.X, Y: v.screenY(v.index(m.ID)) + act.rect.Y + act.rect.Height})
+		}
+	case isActionCard(m.Type):
 	case open && v.onOpenMedia != nil:
 		v.onOpenMedia(m)
 	case needsDownload(m) && v.onNeedMedia != nil:
@@ -1975,7 +2085,196 @@ func (v *ChatView) activate(m store.Message, open bool) {
 
 // needsDownload reports whether m's media must be downloaded before it can be shown or opened: it
 // never was, or its file is gone (Clear Cache, or deleted by hand).
-func needsDownload(m store.Message) bool { return m.MediaPath == "" || media.Missing(m.MediaPath) }
+func needsDownload(m store.Message) bool {
+	return !isActionCard(m.Type) && (m.MediaPath == "" || media.Missing(m.MediaPath))
+}
+
+func (v *ChatView) actionCardAnchor(id string) walk.Point {
+	i := v.index(id)
+	if i < 0 {
+		return walk.Point{}
+	}
+	b := v.lay.cache[id]
+	x := b.card.X
+	if b.card.Width == 0 {
+		x = b.box.X
+	}
+	pt := win.POINT{X: int32(x), Y: int32(v.screenY(i) + b.card.Y + b.card.Height)}
+	win.ClientToScreen(v.canvas.Handle(), &pt)
+	return walk.Point{X: int(pt.X), Y: int(pt.Y)}
+}
+
+func (v *ChatView) openSecurityPopup(m store.Message) {
+	if !isSecuritySystemNotice(m.Body) {
+		return
+	}
+	pt := v.actionCardAnchor(m.ID)
+	if it, picked := v.runPopup(newSecurityInfoPopupModel(m.Body), pt, nil); picked {
+		v.spanAction(it)
+	}
+}
+
+func (v *ChatView) runBubbleAction(m store.Message, info mediaInfo, act bubbleAction, clientPt walk.Point) {
+	pt := win.POINT{X: int32(clientPt.X), Y: int32(clientPt.Y)}
+	win.ClientToScreen(v.canvas.Handle(), &pt)
+	screenPt := walk.Point{X: int(pt.X), Y: int(pt.Y)}
+	switch act.kind {
+	case actionCardMenu:
+		v.openActionCardPopup(m)
+	case actionCopyText:
+		if act.payload != "" && v.toClipboard(act.payload) {
+			v.flash("Copied " + act.payload)
+		}
+	case actionOpenURL:
+		v.showSpanPopup(spanTarget{kind: linkify.SpanURL, raw: act.payload}, screenPt)
+	case actionPhoneCall:
+		v.showSpanPopup(spanTarget{kind: linkify.SpanPhone, raw: act.payload}, screenPt)
+	case actionListMenu:
+		if info.rich == nil {
+			return
+		}
+		if it, picked := v.runPopup(newListMenuPopupModel(*info.rich), screenPt, nil); picked {
+			v.spanAction(it)
+			if it.raw != "" {
+				v.flash("Copied " + it.raw)
+			}
+		}
+	case actionReplyChoice:
+		if it, picked := v.runPopup(newQuickReplyPopupModel(act.label, act.payload), screenPt, nil); picked {
+			v.spanAction(it)
+			if it.raw != "" {
+				v.flash("Copied " + it.raw)
+			}
+		}
+	case actionInfoCard:
+		title := cmp.Or(info.name, act.label)
+		sub := cmp.Or(info.sub, act.payload)
+		if it, picked := v.runPopup(newRichInfoPopupModel(title, sub, cmp.Or(act.payload, m.Body)), screenPt, nil); picked {
+			v.spanAction(it)
+			if it.raw != "" {
+				v.flash("Copied")
+			}
+		}
+	}
+}
+
+func (v *ChatView) openActionCardPopup(m store.Message) {
+	if len(m.MediaMeta) == 0 {
+		return
+	}
+	var pb waE2E.Message
+	if proto.Unmarshal(m.MediaMeta, &pb) != nil {
+		return
+	}
+	pt := v.actionCardAnchor(m.ID)
+	switch m.Type {
+	case "contact":
+		model, phones := newContactPopupModel(whatsapp.ContactEntries(&pb))
+		it, ok := v.runPopup(model, pt, func(lp *linkPopup) {
+			for _, phone := range phones {
+				p := phone
+				if v.onCheckPhone != nil {
+					v.onCheckPhone(p, func(registered bool, display, jid string) {
+						runOnUI(v.canvas, func() {
+							lp.updateContactPhoneCheck(p, registered, display, jid)
+						})
+					})
+				} else {
+					lp.updateContactPhoneCheck(p, false, "", "")
+				}
+			}
+		})
+		if ok {
+			v.spanAction(it)
+		}
+	case "group_invite":
+		gJID, code, name, _, exp, _, ok := whatsapp.GroupInviteDetails(&pb)
+		if !ok {
+			return
+		}
+		inviter := cmp.Or(m.WireSenderJID, m.SenderJID)
+		model := newGroupInvitePopupModel(gJID, inviter, code, name, exp)
+		it, picked := v.runPopup(model, pt, func(lp *linkPopup) {
+			if v.onPreviewGroupInvite != nil {
+				v.onPreviewGroupInvite(gJID, inviter, code, exp, func(gp whatsapp.GroupPreview, err error) {
+					runOnUI(v.canvas, func() {
+						lp.updateGroupInvitePreview(gp, err)
+					})
+				})
+			}
+		})
+		if picked && it.action == popupJoinGroup && v.onJoinGroupInvite != nil {
+			v.onJoinGroupInvite(it.jid, it.url, it.raw, it.exp, it.display)
+		}
+	case "location":
+		lat, lon, _, _, u, _, _, ok := whatsapp.LocationCoords(&pb)
+		if !ok {
+			return
+		}
+		if it, picked := v.runPopup(newLocationPopupModel(lat, lon, u), pt, nil); picked {
+			v.spanAction(it)
+		}
+	case "poll":
+		question, selectable, tallies, ok := whatsapp.PollTallies(m, m.AccountID)
+		if !ok {
+			return
+		}
+		it, picked := v.runPopup(newPollPopupModel(m.ID, question, selectable, tallies), pt, nil)
+		if picked && it.action == popupVotePoll && v.onVotePoll != nil {
+			v.onVotePoll(m, togglePollSelection(tallies, selectable, it.raw))
+		}
+	case "event":
+		_, _, _, _, joinURL, _, ok := whatsapp.EventDetails(&pb)
+		if !ok {
+			return
+		}
+		if it, picked := v.runPopup(newEventPopupModel(joinURL, m.Body), pt, nil); picked {
+			v.spanAction(it)
+		}
+	case "product":
+		_, _, _, _, rawURL, ok := whatsapp.ProductDetails(&pb)
+		if !ok {
+			return
+		}
+		if it, picked := v.runPopup(newProductPopupModel(rawURL, m.Body), pt, nil); picked {
+			v.spanAction(it)
+		}
+	case "order":
+		if it, picked := v.runPopup(newOrderPopupModel(m.Body), pt, nil); picked {
+			v.spanAction(it)
+		}
+	}
+}
+
+func togglePollSelection(tallies []whatsapp.PollOptionTally, selectable int, picked string) []string {
+	if selectable == 1 {
+		for _, t := range tallies {
+			if t.Name == picked && t.Voted {
+				return nil
+			}
+		}
+		return []string{picked}
+	}
+	var out []string
+	found := false
+	for _, t := range tallies {
+		if t.Name == picked {
+			found = true
+			if !t.Voted {
+				out = append(out, t.Name)
+			}
+		} else if t.Voted {
+			out = append(out, t.Name)
+		}
+	}
+	if !found {
+		out = append(out, picked)
+	}
+	if selectable > 0 && len(out) > selectable {
+		out = out[len(out)-selectable:]
+	}
+	return out
+}
 
 func (v *ChatView) headerKey(k walk.Key) bool {
 	if k == walk.KeyReturn || k == walk.KeySpace {
@@ -2095,7 +2394,11 @@ func (v *ChatView) paintPick(c *walk.Canvas, b bubble, dy int) error {
 	return errors.Join(c.FillRectanglePixels(tint, row), c.FillRectanglePixels(bar, walk.Rectangle{Width: s(3), Y: row.Y, Height: row.Height}))
 }
 
-var cardIcons = map[string]icons.Icon{"document": icons.IconDocument, "video": icons.IconVideo, "audio": icons.IconAudio, "sticker": icons.IconEmoji}
+var cardIcons = map[string]icons.Icon{
+	"document": icons.IconDocument, "video": icons.IconVideo, "audio": icons.IconAudio, "sticker": icons.IconEmoji,
+	"contact": icons.IconChat, "group_invite": icons.IconAdd, "location": icons.IconExternal, "poll": icons.IconSelectAll,
+	"call": icons.IconPhone, "event": icons.IconCalendar, "product": icons.IconTag, "order": icons.IconTag,
+}
 
 func linkSpanColor(p theme.Palette) walk.Color {
 	if isDark(p) {
@@ -2123,6 +2426,13 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 	if b.kind == kindSystem {
 		if err := icons.FillRounded(c, at(b.box), s(bubbleRadius), theme.Color(p.Header)); err != nil {
 			return err
+		}
+		if isSecuritySystemNotice(m.Body) {
+			accent := theme.Color(p.Accent)
+			tint := 0x1c000000 | uint32(accent.R())<<16 | uint32(accent.G())<<8 | uint32(accent.B())
+			if err := icons.FillRoundedARGB(c, at(b.box), s(bubbleRadius), tint); err != nil {
+				return err
+			}
 		}
 		return drawText(c, dpi, m.Body, 9, 0, secondary, at(b.box), centerText)
 	}
@@ -2195,10 +2505,51 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 			)
 		}
 	}
+	if len(b.pollRows) > 0 {
+		accent := theme.Color(p.Accent)
+		errs = append(errs,
+			drawText(c, dpi, b.pollTitle, bodyPt, walk.FontBold, theme.Color(p.Text), at(b.pollTitleRect), leftText),
+			drawText(c, dpi, b.pollSub, metaPt, 0, secondary, at(b.pollSubRect), leftText))
+		for _, pr := range b.pollRows {
+			chk := at(pr.check)
+			if pr.voted {
+				if pr.single {
+					errs = append(errs, icons.FillARGB(c, chk, 0xff000000|uint32(accent.R())<<16|uint32(accent.G())<<8|uint32(accent.B())))
+				} else {
+					errs = append(errs, icons.FillRounded(c, chk, s(4), accent))
+				}
+				errs = append(errs, icons.Draw(c, icons.IconCheck, inset(chk, s(2)), walk.RGB(255, 255, 255)))
+			} else {
+				rad := s(4)
+				if pr.single {
+					rad = chk.Width / 2
+				}
+				errs = append(errs,
+					icons.FillRounded(c, chk, rad, secondary),
+					icons.FillRounded(c, inset(chk, s(1)), max(1, rad-s(1)), theme.Color(bubbleColor(p, b.out))))
+			}
+			bar := at(pr.bar)
+			cntW := 0
+			if pr.count != "" {
+				cntW = s(28)
+				cntRect := walk.Rectangle{X: bar.X + bar.Width - cntW, Y: chk.Y, Width: cntW, Height: s(18)}
+				errs = append(errs, drawText(c, dpi, pr.count, metaPt, walk.FontBold, secondary, cntRect, rightText))
+			}
+			lblRect := walk.Rectangle{X: bar.X, Y: chk.Y, Width: max(1, bar.Width-cntW-s(4)), Height: s(18)}
+			errs = append(errs,
+				drawText(c, dpi, pr.name, namePt, 0, theme.Color(p.Text), lblRect, leftText),
+				icons.FillRounded(c, bar, bar.Height/2, theme.Color(p.ChatBg)))
+			if pr.fillW > 0 {
+				fill := walk.Rectangle{X: bar.X, Y: bar.Y, Width: pr.fillW, Height: bar.Height}
+				errs = append(errs, icons.FillRounded(c, fill, fill.Height/2, accent))
+			}
+		}
+	}
 	if b.card.Width > 0 {
 		card := at(b.card)
+		isRichCard := m.Type == "text" && b.info.rich != nil && b.info.rich.CardTitle != ""
 		icon, title, sub, dl := cardParts(card, dpi)
-		if m.MediaPath != "" { // no download button: the labels take its room
+		if (!isActionCard(m.Type) && !isRichCard && m.MediaPath != "") || ((isActionCard(m.Type) || isRichCard) && !isClickableCard(m.Type)) { // no right-side button: labels take its room
 			title.Width = card.X + card.Width - s(12) - title.X
 			sub.Width = title.Width
 		}
@@ -2207,12 +2558,55 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 		if loading && pct >= 0 {
 			size = strings.TrimSuffix(fmt.Sprintf("%d%% · %s", pct, size), " · ")
 		}
+		cardIcon := cardIcons[m.Type]
+		if m.Type == "call" && b.info.video {
+			cardIcon = icons.IconVideo
+		}
+		if isRichCard {
+			switch b.info.rich.CardIcon {
+			case "tag":
+				cardIcon = icons.IconTag
+			case "chat":
+				cardIcon = icons.IconChat
+			case "audio":
+				cardIcon = icons.IconAudio
+			default:
+				cardIcon = icons.IconDocument
+			}
+		}
+		errs = append(errs, icons.FillRounded(c, card, s(6), theme.Color(p.ChatBg)))
+		switch {
+		case isActionCard(m.Type) && b.preview:
+			if bmp := v.thumbFor(m, true, icon.Width, icon.Height); bmp != nil {
+				errs = append(errs, c.DrawImageStretchedPixels(bmp, icon))
+			} else {
+				errs = append(errs, icons.Draw(c, cardIcon, icon, secondary))
+			}
+		case m.Type == "contact" && !strings.HasSuffix(name, " contacts"):
+			errs = append(errs, drawAvatar(c, dpi, icon, name, m.ID, 10))
+		case m.Type == "call" && b.info.callMissed:
+			errs = append(errs,
+				icons.FillARGB(c, icon, 0x28dc3545),
+				icons.Draw(c, cardIcon, inset(icon, s(7)), walk.RGB(220, 53, 69)))
+		case (m.Type == "event" || m.Type == "call") && b.info.eventTS > 0:
+			t := time.Unix(b.info.eventTS, 0).Local()
+			accent := theme.Color(p.Accent)
+			headH := icon.Height * 38 / 100
+			errs = append(errs,
+				icons.FillRounded(c, icon, s(6), theme.Color(bubbleColor(p, b.out))),
+				icons.FillRounded(c, walk.Rectangle{X: icon.X, Y: icon.Y, Width: icon.Width, Height: headH}, s(4), accent),
+				drawText(c, dpi, strings.ToUpper(t.Format("Jan")), 7, walk.FontBold, walk.RGB(255, 255, 255), walk.Rectangle{X: icon.X, Y: icon.Y, Width: icon.Width, Height: headH}, centerText),
+				drawText(c, dpi, t.Format("2"), 11, walk.FontBold, theme.Color(p.Text), walk.Rectangle{X: icon.X, Y: icon.Y + headH, Width: icon.Width, Height: icon.Height - headH}, centerText))
+		default:
+			errs = append(errs, icons.Draw(c, cardIcon, icon, secondary))
+		}
 		errs = append(errs,
-			icons.FillRounded(c, card, s(6), theme.Color(p.ChatBg)),
-			icons.Draw(c, cardIcons[m.Type], icon, secondary),
-			drawText(c, dpi, name, bodyPt, 0, theme.Color(p.Text), title, leftText),
+			drawText(c, dpi, name, bodyPt, walk.FontBold, theme.Color(p.Text), title, leftText),
 			drawText(c, dpi, size, metaPt, 0, secondary, sub, leftText))
 		switch {
+		case isClickableCard(m.Type):
+			errs = append(errs, icons.Draw(c, icons.IconChevronRight, dl, secondary))
+		case isActionCard(m.Type), isRichCard:
 		case loading:
 			errs = append(errs, v.downloadRing(c, dl, secondary, pct))
 		case m.MediaPath == "":
@@ -2258,7 +2652,7 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 			lineUnits := b.units[ln.start:ln.end]
 			r.X = left + lineIndent(b.indents, li)
 			if ln.start < len(b.styles) && b.styles[ln.start]&fontQuote != 0 {
-				errs = append(errs, fillBack(c, walk.Rectangle{X: left, Y: r.Y, Width: s(quoteBarW), Height: r.Height}, secondary))
+				errs = append(errs, fillBack(c, walk.Rectangle{X: left + s(1), Y: r.Y + s(2), Width: max(2, s(2)), Height: max(1, r.Height-s(4))}, secondary))
 			}
 			var adv []int
 			getAdv := func() []int {
@@ -2341,6 +2735,31 @@ func (v *ChatView) paintBubble(c *walk.Canvas, m *store.Message, b bubble, dy in
 	errs = append(errs, drawText(c, dpi, metaText(*m), metaPt, 0, secondary, at(b.time), rightText))
 	if icon, color, ok := tickFor(p, m.Status); ok && b.ticks.Width > 0 {
 		errs = append(errs, icons.Draw(c, icon, at(b.ticks), theme.Color(color)))
+	}
+	if len(b.actions) > 0 {
+		accent := theme.Color(p.Accent)
+		msAct := &gdiMeasurer{dpi: dpi, cdpi: v.cdpi}
+		divBrush, divErr := brushFor(p.ChatBg)
+		errs = append(errs, divErr)
+		for _, act := range b.actions {
+			r := at(act.rect)
+			if divErr == nil {
+				errs = append(errs, c.FillRectanglePixels(divBrush, walk.Rectangle{X: r.X + s(4), Y: r.Y, Width: max(1, r.Width-s(8)), Height: 1}))
+				if r.X > b.box.X {
+					errs = append(errs, c.FillRectanglePixels(divBrush, walk.Rectangle{X: r.X, Y: r.Y + s(4), Width: 1, Height: max(1, r.Height-s(8))}))
+				}
+			}
+			icSz := s(14)
+			tw, _ := msAct.measure(act.label, namePt, walk.FontBold, max(1, r.Width-icSz-s(16)))
+			totalW := icSz + s(6) + tw
+			sx := r.X + max(s(8), (r.Width-totalW)/2)
+			icRect := walk.Rectangle{X: sx, Y: r.Y + (r.Height-icSz)/2, Width: icSz, Height: icSz}
+			txtRect := walk.Rectangle{X: sx + icSz + s(6), Y: r.Y, Width: max(1, r.X+r.Width-s(8)-(sx+icSz+s(6))), Height: r.Height}
+			errs = append(errs,
+				icons.Draw(c, act.icon, icRect, accent),
+				drawText(c, dpi, act.label, namePt, walk.FontBold, accent, txtRect, leftText))
+		}
+		errs = append(errs, msAct.close())
 	}
 	if b.reacts.Width > 0 { // a pill in the chat's colour ring, as if cut out of the bubble's edge
 		r := at(b.reacts)

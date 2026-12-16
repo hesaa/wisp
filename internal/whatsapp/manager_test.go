@@ -18,12 +18,15 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"go.mau.fi/whatsmeow/util/gcmutil"
+	"go.mau.fi/whatsmeow/util/hkdfutil"
 	"google.golang.org/protobuf/proto"
 
 	"wa-go/internal/media"
@@ -71,6 +74,8 @@ type fakeClient struct {
 	isOnWAErr   error
 	isOnWACalls [][]string
 	patches     []appstate.PatchInfo // one per SendAppState call
+	decryptErr  error
+	decryptMsg  *waE2E.Message
 }
 
 func (f *fakeClient) GetGroupInfo(_ context.Context, jid types.JID) (*types.GroupInfo, error) {
@@ -200,6 +205,10 @@ func (f *fakeClient) PNForLID(_ context.Context, lid types.JID) (types.JID, erro
 
 func (f *fakeClient) ContactName(_ context.Context, jid types.JID) (string, error) {
 	return f.names[jid], nil
+}
+
+func (f *fakeClient) DecryptSecretEncryptedMessage(_ context.Context, _ *events.Message) (*waE2E.Message, error) {
+	return f.decryptMsg, f.decryptErr
 }
 
 func (f *fakeClient) SendPresence(_ context.Context, p types.Presence) error {
@@ -846,15 +855,135 @@ func TestEditAndRevokeOnlyByTheAuthor(t *testing.T) {
 	ownOtherDevice.Info.IsFromMe = true
 	fa.pns = map[types.JID]types.JID{carolLID: carol}
 	handle(edit(alice, "t1", "fixed"), revoke(alice, "i1"), revoke(alice, "i1"), ownOtherDevice, edit(carol, "c1", "carol"))
+	wrappedEdit := edit(alice, "t1", "fixed twice")
+	wrappedEdit.Message = &waE2E.Message{EditedMessage: &waE2E.FutureProofMessage{Message: wrappedEdit.Message}}
+	handle(wrappedEdit)
 	r := rows()
-	if r["t1"].Body != "fixed" || r[own.ID].Body != "mine, edited" || r["c1"].Body != "carol" {
+	if r["t1"].Body != "fixed twice" || r[own.ID].Body != "mine, edited" || r["c1"].Body != "carol" {
 		t.Fatalf("edits: %+v", r)
 	}
 	if i := r["i1"]; i.Type != TypeRevoked || i.Body != revokedBody || len(i.MediaMeta) != 0 || i.MediaPath != "" {
 		t.Fatalf("revoke: %+v", i)
 	}
-	if !slices.Equal(revised, []string{"t1", "i1", own.ID, "c1"}) { // the repeated revoke changed nothing
+	if !slices.Equal(revised, []string{"t1", "i1", own.ID, "c1", "t1"}) { // the repeated revoke changed nothing
 		t.Fatalf("revised events %v", revised)
+	}
+}
+
+func TestReviseSecretEncryptedGroupEdit(t *testing.T) {
+	m, db := newTestManager(t)
+	dev := m.container.NewDevice()
+	dev.ID = &types.JID{User: acctA, Server: types.DefaultUserServer}
+	sig, advKey := make([]byte, 64), make([]byte, 32)
+	dev.Account = &waAdv.ADVSignedDeviceIdentity{
+		Details: []byte{0}, AccountSignature: sig, AccountSignatureKey: advKey, DeviceSignature: sig,
+	}
+	if err := dev.Save(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cli := liveClient{whatsmeow.NewClient(dev, nil)}
+	group := types.NewJID("120363000000000099", types.GroupServer)
+	rafliLID := types.NewJID("29124626239687", types.HiddenUserServer)
+	rafliPN := types.NewJID("6285163675175", types.DefaultUserServer)
+	if err := cli.Store.LIDs.PutLIDMapping(ctx, rafliLID, rafliPN); err != nil {
+		t.Fatal(err)
+	}
+
+	var revised []RevisedEvent
+	m.AddListener(func(e any) {
+		if ev, ok := e.(RevisedEvent); ok {
+			revised = append(revised, ev)
+		}
+	})
+
+	origEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: rafliLID, SenderAlt: rafliPN, IsGroup: true},
+			ID:            "orig1", PushName: "Rafli", Timestamp: time.Unix(1000, 0),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("before edit")},
+	}
+	if err := m.handleEvent(ctx, acctA, cli, origEvt); err != nil {
+		t.Fatal(err)
+	}
+	msgSecret := []byte("0123456789abcdef0123456789abcdef")
+	if err := cli.Store.MsgSecrets.PutMessageSecret(ctx, group, rafliLID, "orig1", msgSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	inner := &waE2E.Message{
+		ProtocolMessage: &waE2E.ProtocolMessage{
+			Type: waE2E.ProtocolMessage_MESSAGE_EDIT.Enum(),
+			Key: &waCommon.MessageKey{
+				RemoteJID: proto.String(group.String()), FromMe: proto.Bool(true),
+				ID: proto.String("orig1"), Participant: proto.String(rafliLID.String()),
+			},
+			EditedMessage: &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text:        proto.String("after edit @260206449700980"),
+					ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"260206449700980@lid"}},
+				},
+			},
+		},
+	}
+	pt, err := proto.Marshal(inner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hkdfInfo := []byte("orig1" + rafliLID.String() + rafliLID.String() + string(whatsmeow.EncSecretMessageEdit))
+	key := hkdfutil.SHA256(msgSecret, nil, hkdfInfo, 32)
+	iv := []byte("123456789012")
+	ct, err := gcmutil.Encrypt(key, iv, pt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	editEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: rafliLID, SenderAlt: rafliPN, IsGroup: true},
+			ID:            "edit1", PushName: "Rafli", Timestamp: time.Unix(1005, 0),
+		},
+		Message: &waE2E.Message{
+			SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+				TargetMessageKey: inner.ProtocolMessage.Key,
+				EncPayload:       ct,
+				EncIV:            iv,
+				SecretEncType:    waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum(),
+			},
+		},
+	}
+	if err := m.handleEvent(ctx, acctA, cli, editEvt); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok, err := db.GetMessage(acctA, group.String(), "orig1")
+	if err != nil || !ok {
+		t.Fatalf("GetMessage: ok=%v err=%v", ok, err)
+	}
+	if got.Body != "after edit @260206449700980" || !got.Edited || got.Mentions != "260206449700980@lid" {
+		t.Fatalf("edited message = %+v", got)
+	}
+	if !slices.Equal(revised, []RevisedEvent{{AccountID: acctA, ChatJID: group.String(), ID: "orig1"}}) {
+		t.Fatalf("revised events = %+v", revised)
+	}
+
+	// Missing original message secret is skipped without failing event ack.
+	missingSecret := &events.Message{
+		Info: editEvt.Info,
+		Message: &waE2E.Message{
+			SecretEncryptedMessage: &waE2E.SecretEncryptedMessage{
+				TargetMessageKey: &waCommon.MessageKey{
+					RemoteJID: proto.String(group.String()), FromMe: proto.Bool(true),
+					ID: proto.String("unknown"), Participant: proto.String(rafliLID.String()),
+				},
+				EncPayload:    ct,
+				EncIV:         iv,
+				SecretEncType: waE2E.SecretEncryptedMessage_MESSAGE_EDIT.Enum(),
+			},
+		},
+	}
+	if err := m.handleEvent(ctx, acctA, cli, missingSecret); err != nil {
+		t.Fatalf("missing secret returned err: %v", err)
 	}
 }
 

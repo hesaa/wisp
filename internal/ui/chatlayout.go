@@ -33,6 +33,8 @@ const (
 	thumbSide    = 240 // thumbnails fit a square this big
 	stickerSide  = 140 // stickers a smaller one
 	cardW, cardH = 280, 64
+	actionBtnH   = 32
+	pollRowH     = 36
 	nameH        = 18 // sender name line in groups
 	metaH        = 15 // time and ticks
 	metaGap      = 10 // between a text's last line and its time
@@ -79,13 +81,21 @@ const (
 
 // mediaInfo is what a bubble shows of a message's MediaMeta.
 type mediaInfo struct {
-	size    uint64
-	name    string // document file name
-	w, h    int    // pixel size of an image, video or sticker; 0 when unknown
-	preview []byte // embedded thumbnail (JPEG; PNG for stickers); not kept in layouts
-	gif     bool   // a video sent as a GIF
-	voice   bool   // audio recorded in the app (a voice message)
-	note    bool   // a round video note
+	size       uint64
+	name       string // document file name or action-card title
+	sub        string // action-card subtitle
+	w, h       int    // pixel size of an image, video or sticker; 0 when unknown
+	preview    []byte // embedded thumbnail (JPEG; PNG for stickers); not kept in layouts
+	gif        bool   // a video sent as a GIF
+	voice      bool   // audio recorded in the app (a voice message)
+	note       bool   // a round video note
+	video          bool   // video call flag for call cards
+	callMissed     bool   // missed call accent
+	actionCard     bool   // contact, group_invite, location, poll, call, event, product, or order card (no media download)
+	pollSelectable int
+	pollOpts       []whatsapp.PollOptionTally
+	eventTS        int64
+	rich           *whatsapp.RichTextDetails
 }
 
 // parseMedia reads a message's MediaMeta, the marshaled media sub-message of its type.
@@ -94,6 +104,18 @@ func parseMedia(m *store.Message) (mediaInfo, error) {
 		return mediaInfo{}, nil
 	}
 	switch m.Type {
+	case "text":
+		var x waE2E.Message
+		if proto.Unmarshal(m.MediaMeta, &x) == nil {
+			if rich, ok := whatsapp.ExtractRichText(&x); ok {
+				return mediaInfo{
+					name:       rich.CardTitle,
+					sub:        rich.CardSub,
+					actionCard: rich.CardTitle != "",
+					rich:       &rich,
+				}, nil
+			}
+		}
 	case "image":
 		var x waE2E.ImageMessage
 		err := proto.Unmarshal(m.MediaMeta, &x)
@@ -114,6 +136,109 @@ func parseMedia(m *store.Message) (mediaInfo, error) {
 		var x waE2E.StickerMessage
 		err := proto.Unmarshal(m.MediaMeta, &x)
 		return mediaInfo{size: x.GetFileLength(), w: int(x.GetWidth()), h: int(x.GetHeight()), preview: x.GetPngThumbnail()}, err
+	case "contact":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		entries := whatsapp.ContactEntries(&x)
+		name, sub := "Contact", "Tap to view"
+		if len(entries) == 1 {
+			name = cmp.Or(entries[0].DisplayName, "Contact")
+			if len(entries[0].Phones) > 0 {
+				sub = entries[0].Phones[0]
+			}
+		} else if len(entries) > 1 {
+			name = fmt.Sprintf("%d contacts", len(entries))
+			if entries[0].DisplayName != "" {
+				sub = entries[0].DisplayName + "…"
+			}
+		}
+		return mediaInfo{name: name, sub: sub, actionCard: err == nil && len(entries) > 0}, err
+	case "group_invite":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		_, _, name, caption, _, thumb, ok := whatsapp.GroupInviteDetails(&x)
+		return mediaInfo{
+			name:       cmp.Or(name, "Group invite"),
+			sub:        cmp.Or(caption, "Group invite · Click to join"),
+			preview:    thumb,
+			actionCard: err == nil && ok,
+		}, err
+	case "location":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		lat, lon, name, addr, _, live, thumb, ok := whatsapp.LocationCoords(&x)
+		title := cmp.Or(name, addr)
+		if title == "" {
+			if live {
+				title = "Live location"
+			} else {
+				title = "Location"
+			}
+		}
+		sub := addr
+		if sub == "" && (lat != 0 || lon != 0) {
+			sub = fmt.Sprintf("%.5f, %.5f", lat, lon)
+		}
+		if sub == "" {
+			sub = "Open in Maps"
+		}
+		return mediaInfo{name: title, sub: sub, preview: thumb, actionCard: err == nil && ok}, err
+	case "poll":
+		name, selectable, tallies, ok := whatsapp.PollTallies(*m, m.AccountID)
+		total := 0
+		for _, t := range tallies {
+			total += t.Count
+		}
+		mode := "Select one or more"
+		if selectable == 1 {
+			mode = "Select one"
+		}
+		sub := fmt.Sprintf("%s · Click to vote", mode)
+		if total > 0 {
+			sub = fmt.Sprintf("%d votes · %s", total, mode)
+		}
+		return mediaInfo{name: cmp.Or(name, "Poll"), sub: sub, actionCard: ok, pollSelectable: selectable, pollOpts: tallies}, nil
+	case "call":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		title, sub, video, scheduled, ok := whatsapp.CallDetails(&x)
+		if scheduled && sub != "" {
+			title = cmp.Or(title, "Scheduled call")
+		}
+		missed := strings.Contains(sub, "Missed") || (x.GetCallLogMesssage() != nil && x.GetCallLogMesssage().GetCallOutcome() == waE2E.CallLogMessage_MISSED)
+		return mediaInfo{name: cmp.Or(title, "Call"), sub: sub, video: video, callMissed: missed, actionCard: err == nil && ok, eventTS: whatsapp.EventStartUnix(&x)}, err
+	case "event":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		title, when, loc, _, _, canceled, ok := whatsapp.EventDetails(&x)
+		if canceled && title != "" {
+			title = "[Canceled] " + title
+		}
+		var subParts []string
+		if when != "" {
+			subParts = append(subParts, when)
+		}
+		if loc != "" {
+			subParts = append(subParts, loc)
+		}
+		return mediaInfo{name: cmp.Or(title, "Event"), sub: cmp.Or(strings.Join(subParts, " · "), "Event"), actionCard: err == nil && ok, eventTS: whatsapp.EventStartUnix(&x)}, err
+	case "product":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		title, price, _, footer, _, ok := whatsapp.ProductDetails(&x)
+		var subParts []string
+		if price != "" {
+			subParts = append(subParts, price)
+		}
+		if footer != "" {
+			subParts = append(subParts, footer)
+		}
+		return mediaInfo{name: cmp.Or(title, "Product"), sub: cmp.Or(strings.Join(subParts, " · "), "Product"), actionCard: err == nil && ok}, err
+	case "order":
+		var x waE2E.Message
+		err := proto.Unmarshal(m.MediaMeta, &x)
+		title, sub, _, thumb, ok := whatsapp.OrderDetails(&x)
+		return mediaInfo{name: cmp.Or(title, "Order"), sub: cmp.Or(sub, "Order"), preview: thumb, actionCard: err == nil && ok}, err
 	}
 	return mediaInfo{}, nil
 }
@@ -122,6 +247,11 @@ func kindOf(m *store.Message, info mediaInfo) bubbleKind {
 	switch m.Type {
 	case "system":
 		return kindSystem
+	case "text":
+		if info.rich != nil && info.rich.CardTitle != "" {
+			return kindCard
+		}
+		return kindText
 	case "image":
 		return kindImage
 	case "sticker": // its file is a picture: shown once downloaded, its embedded preview until then
@@ -133,6 +263,10 @@ func kindOf(m *store.Message, info mediaInfo) bubbleKind {
 		return kindCard
 	case "audio", "document":
 		return kindCard
+	case "contact", "group_invite", "location", "poll", "call", "event", "product", "order":
+		if info.actionCard {
+			return kindCard
+		}
 	}
 	return kindText
 }
@@ -152,6 +286,80 @@ func bubbleText(m *store.Message, info mediaInfo, d ...*Directory) (string, [][2
 		return "Unsupported message", nil, true
 	case "audio", "sticker":
 		return "", nil, false
+	case "contact", "group_invite", "call":
+		if info.actionCard {
+			return "", nil, false
+		}
+	case "event":
+		if info.actionCard {
+			var pb waE2E.Message
+			if proto.Unmarshal(m.MediaMeta, &pb) == nil {
+				_, _, _, desc, joinURL, _, ok := whatsapp.EventDetails(&pb)
+				if ok {
+					var parts []string
+					if desc != "" {
+						parts = append(parts, "_"+strings.ReplaceAll(desc, "_", "")+"_")
+					}
+					if joinURL != "" {
+						parts = append(parts, joinURL)
+					}
+					return strings.Join(parts, "\n"), nil, false
+				}
+			}
+			return "", nil, false
+		}
+	case "product":
+		if info.actionCard {
+			var pb waE2E.Message
+			if proto.Unmarshal(m.MediaMeta, &pb) == nil {
+				_, _, desc, _, rawURL, ok := whatsapp.ProductDetails(&pb)
+				if ok {
+					var parts []string
+					if desc != "" {
+						parts = append(parts, desc)
+					}
+					if rawURL != "" {
+						parts = append(parts, rawURL)
+					}
+					return strings.Join(parts, "\n"), nil, false
+				}
+			}
+			return "", nil, false
+		}
+	case "order":
+		if info.actionCard {
+			var pb waE2E.Message
+			if proto.Unmarshal(m.MediaMeta, &pb) == nil {
+				_, _, note, _, ok := whatsapp.OrderDetails(&pb)
+				if ok && note != "" {
+					return note, nil, false
+				}
+			}
+			return "", nil, false
+		}
+	case "location":
+		if info.actionCard {
+			var pb waE2E.Message
+			if proto.Unmarshal(m.MediaMeta, &pb) == nil && pb.GetLocationMessage() != nil {
+				if c := strings.TrimSpace(pb.GetLocationMessage().GetComment()); c != "" {
+					return c, nil, false
+				}
+			}
+			return "", nil, false
+		}
+	case "text":
+		if info.rich != nil {
+			if info.rich.Body == "" {
+				return "", nil, false
+			}
+			trimmed := strings.TrimRight(info.rich.Body, " \t\r\n")
+			rewritten, spans := rewriteMentions(trimmed, m.Mentions, dir)
+			return rewritten, spans, false
+		}
+	case "poll":
+		if info.actionCard {
+			return "", nil, false
+		}
 	case "document":
 		if info.name == "" || m.Body == info.name { // the body is the file name, shown on the card
 			return "", nil, false
@@ -186,6 +394,12 @@ func cardLabels(m *store.Message, info mediaInfo) (title, sub string) {
 		return "Video", size
 	case "audio":
 		return "Audio", size
+	case "contact", "group_invite", "location", "poll", "call", "event", "product", "order":
+		return info.name, info.sub
+	case "text":
+		if info.rich != nil && info.rich.CardTitle != "" {
+			return info.name, info.sub
+		}
 	}
 	return "Sticker", size
 }
@@ -296,9 +510,92 @@ type bubble struct {
 	linkCard, linkThumb, linkTitle, linkDesc, linkDomain walk.Rectangle
 	linkTitleText, linkDescText, linkDomainText          string
 	linkTargetURL                                        string
+	// inline poll header & option rows (m.Type == "poll")
+	pollTitle, pollSub         string
+	pollTitleRect, pollSubRect walk.Rectangle
+	pollRows                   []pollRowLayout
+	// clickable footer action buttons attached to the bottom of the bubble
+	actions []bubbleAction
 	// reactions chip, hanging below the box; zero when nobody reacted
 	reacts    walk.Rectangle
 	reactText string
+}
+
+type bubbleActionKind int
+
+const (
+	actionCardMenu bubbleActionKind = iota + 1
+	actionListMenu
+	actionCopyText
+	actionOpenURL
+	actionPhoneCall
+	actionReplyChoice
+	actionInfoCard
+)
+
+type bubbleAction struct {
+	rect    walk.Rectangle
+	label   string
+	icon    icons.Icon
+	kind    bubbleActionKind
+	payload string
+}
+
+type pollRowLayout struct {
+	rect   walk.Rectangle
+	check  walk.Rectangle
+	bar    walk.Rectangle
+	fillW  int
+	name   string
+	count  string
+	voted  bool
+	single bool
+}
+
+func buildBubbleActions(m *store.Message, info mediaInfo) []bubbleAction {
+	if info.rich != nil && len(info.rich.Actions) > 0 {
+		out := make([]bubbleAction, 0, len(info.rich.Actions))
+		for _, a := range info.rich.Actions {
+			var kind bubbleActionKind
+			var ic icons.Icon
+			switch a.Kind {
+			case whatsapp.ActionReply:
+				kind, ic = actionReplyChoice, icons.IconReply
+			case whatsapp.ActionURL:
+				kind, ic = actionOpenURL, icons.IconExternal
+			case whatsapp.ActionPhone:
+				kind, ic = actionPhoneCall, icons.IconPhone
+			case whatsapp.ActionCopy:
+				kind, ic = actionCopyText, icons.IconCopy
+			case whatsapp.ActionListMenu:
+				kind, ic = actionListMenu, icons.IconSelectAll
+			default:
+				kind, ic = actionInfoCard, icons.IconChevronRight
+			}
+			out = append(out, bubbleAction{label: a.Label, icon: ic, kind: kind, payload: a.Payload})
+		}
+		return out
+	}
+	if !info.actionCard {
+		return nil
+	}
+	switch m.Type {
+	case "contact":
+		return []bubbleAction{{label: "View contact", icon: icons.IconChat, kind: actionCardMenu}}
+	case "group_invite":
+		return []bubbleAction{{label: "View group", icon: icons.IconChat, kind: actionCardMenu}}
+	case "location":
+		return []bubbleAction{{label: "Open in Maps", icon: icons.IconExternal, kind: actionCardMenu}}
+	case "poll":
+		return []bubbleAction{{label: "View votes", icon: icons.IconSelectAll, kind: actionCardMenu}}
+	case "event":
+		return []bubbleAction{{label: "View details", icon: icons.IconCalendar, kind: actionCardMenu}}
+	case "product":
+		return []bubbleAction{{label: "View item", icon: icons.IconTag, kind: actionCardMenu}}
+	case "order":
+		return []bubbleAction{{label: "View order", icon: icons.IconTag, kind: actionCardMenu}}
+	}
+	return nil
 }
 
 // chevron is the bubble's popup button, shown on hover in its top right corner; zero for none.
@@ -382,7 +679,11 @@ func (l *chatLayout) sender(jid string) string {
 	return l.dir.Name(jid, name)
 }
 
-var quotedKinds = map[string]string{"image": "Photo", "video": "Video", "audio": "Audio", "document": "Document", "sticker": "Sticker"}
+var quotedKinds = map[string]string{
+	"image": "Photo", "video": "Video", "audio": "Audio", "document": "Document", "sticker": "Sticker",
+	"contact": "Contact", "group_invite": "Group invite", "location": "Location", "poll": "Poll",
+	"call": "Call", "event": "Event", "product": "Product", "order": "Order",
+}
 
 // quoteLabels are the author and the one-line excerpt on reply m's card of the message it answers.
 func (l *chatLayout) quoteLabels(m *store.Message) (sender, snippet string) {
@@ -507,9 +808,14 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		b.fwd = walk.Rectangle{X: padX, Y: y, Height: s(nameH)}
 		y += s(nameH)
 	}
+	hasQuote := m.QuotedID != "" || (info.rich != nil && info.rich.QuotedSender != "")
 	quoteW := 0
-	if m.QuotedID != "" {
-		b.quotedSender, b.quotedSnippet = l.quoteLabels(m)
+	if hasQuote {
+		if m.QuotedID != "" {
+			b.quotedSender, b.quotedSnippet = l.quoteLabels(m)
+		} else {
+			b.quotedSender, b.quotedSnippet = info.rich.QuotedSender, info.rich.QuotedSnippet
+		}
 		pad := s(quotePadL + quotePadR)
 		sw, _ := ms.measure(b.quotedSender, namePt, walk.FontBold, 1<<20)
 		tw, _ := ms.measure(b.quotedSnippet, namePt, 0, 1<<20)
@@ -518,42 +824,85 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		y += s(quoteH + quoteGap)
 	}
 	if b.kind != kindText {
-		if !named && !m.Forwarded && m.QuotedID == "" {
-			y = s(bubbleInset)
-		}
-		media := walk.Rectangle{X: s(bubbleInset), Y: y}
-		if b.kind == kindImage {
-			side := thumbSide
-			if m.Type == "sticker" {
-				side = stickerSide
-			}
-			media.Width, media.Height = fitBox(info.w, info.h, s(side), maxW-2*s(bubbleInset))
-			if info.note { // a circle: square box, the picture cropped to it
-				media.Width = min(s(side), maxW-2*s(bubbleInset))
-				media.Height = media.Width
-			}
-			if len(album) > 0 {
-				media.Width = min(s(thumbSide), maxW-2*s(bubbleInset))
-				media.Height = media.Width
-				b.album = len(album)
-				for k := range album {
-					ai, _ := parseMedia(&album[k])
-					b.albumBytes += ai.size
-					if k < 4 {
-						b.albumPreview = append(b.albumPreview, len(ai.preview) > 0)
-					}
+		if m.Type == "poll" && info.actionCard {
+			pollW := min(s(cardW), maxW-2*s(bubbleInset))
+			boxW = pollW + 2*s(bubbleInset)
+			pw := boxW - 2*padX
+			b.pollTitle = cmp.Or(info.name, "Poll")
+			b.pollSub = cmp.Or(info.sub, "Poll")
+			_, th := ms.measure(b.pollTitle, bodyPt, walk.FontBold, pw)
+			b.pollTitleRect = walk.Rectangle{X: padX, Y: y, Width: pw, Height: th}
+			y += th + s(2)
+			_, sh := ms.measure(b.pollSub, metaPt, 0, pw)
+			b.pollSubRect = walk.Rectangle{X: padX, Y: y, Width: pw, Height: sh}
+			y += sh + s(8)
+			maxCount := 0
+			for _, o := range info.pollOpts {
+				if o.Count > maxCount {
+					maxCount = o.Count
 				}
 			}
-			b.thumb = media
+			barW := max(1, pw-s(24))
+			for _, o := range info.pollOpts {
+				fillW := 0
+				if maxCount > 0 && o.Count > 0 {
+					fillW = max(s(4), barW*o.Count/maxCount)
+				}
+				cnt := ""
+				if o.Count > 0 {
+					cnt = fmt.Sprintf("%d", o.Count)
+				}
+				b.pollRows = append(b.pollRows, pollRowLayout{
+					rect:   walk.Rectangle{X: padX, Y: y, Width: pw, Height: s(pollRowH)},
+					check:  walk.Rectangle{X: padX, Y: y + s(3), Width: s(16), Height: s(16)},
+					bar:    walk.Rectangle{X: padX + s(24), Y: y + s(24), Width: barW, Height: s(5)},
+					fillW:  fillW,
+					name:   o.Name,
+					count:  cnt,
+					voted:  o.Voted,
+					single: info.pollSelectable == 1,
+				})
+				y += s(pollRowH)
+			}
+			maxW = boxW
 		} else {
-			media.Width, media.Height = min(s(cardW), maxW-2*s(bubbleInset)), s(cardH)
-			b.card = media
-		}
-		y += media.Height
-		boxW = media.Width + 2*s(bubbleInset)
-		maxW = boxW // a caption wraps to the media's width
-		if text != "" {
-			y += s(bubblePadY)
+			if !named && !m.Forwarded && !hasQuote {
+				y = s(bubbleInset)
+			}
+			media := walk.Rectangle{X: s(bubbleInset), Y: y}
+			if b.kind == kindImage {
+				side := thumbSide
+				if m.Type == "sticker" {
+					side = stickerSide
+				}
+				media.Width, media.Height = fitBox(info.w, info.h, s(side), maxW-2*s(bubbleInset))
+				if info.note { // a circle: square box, the picture cropped to it
+					media.Width = min(s(side), maxW-2*s(bubbleInset))
+					media.Height = media.Width
+				}
+				if len(album) > 0 {
+					media.Width = min(s(thumbSide), maxW-2*s(bubbleInset))
+					media.Height = media.Width
+					b.album = len(album)
+					for k := range album {
+						ai, _ := parseMedia(&album[k])
+						b.albumBytes += ai.size
+						if k < 4 {
+							b.albumPreview = append(b.albumPreview, len(ai.preview) > 0)
+						}
+					}
+				}
+				b.thumb = media
+			} else {
+				media.Width, media.Height = min(s(cardW), maxW-2*s(bubbleInset)), s(cardH)
+				b.card = media
+			}
+			y += media.Height
+			boxW = media.Width + 2*s(bubbleInset)
+			maxW = boxW // a caption wraps to the media's width
+			if text != "" {
+				y += s(bubblePadY)
+			}
 		}
 	}
 
@@ -576,7 +925,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		boxW = max(boxW, twWithMeta+2*padX)
 	}
 	boxW = max(boxW, nameW+2*padX, fwdW+2*padX, metaW+2*padX)
-	if m.QuotedID != "" && b.kind == kindText { // media keeps its width: the card's line is cut short instead
+	if hasQuote && b.kind == kindText { // media keeps its width: the card's line is cut short instead
 		boxW = max(boxW, quoteW+2*padX)
 	}
 
@@ -584,7 +933,7 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		(m.LinkTitle != "" || m.LinkDesc != "" || len(m.LinkThumb) > 0)
 	if hasLinkCard {
 		boxW = max(boxW, min(s(linkCardMinW)+2*s(bubbleInset), maxW))
-		if !named && m.QuotedID == "" {
+		if !named && !hasQuote {
 			y = s(bubbleInset)
 		}
 		cw := max(1, boxW-2*s(bubbleInset))
@@ -644,7 +993,16 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		y = metaY + s(metaH)
 	}
 	y += s(bubblePadY)
-	if m.QuotedID != "" {
+	right := boxW - padX
+	actions := buildBubbleActions(m, info)
+	if len(actions) > 0 {
+		minActW := min(s(cardW), l.width*bubbleMaxPct/100)
+		if boxW < minActW {
+			boxW = minActW
+			right = boxW - padX
+		}
+	}
+	if hasQuote {
 		b.quotedBox.Width = boxW - 2*padX
 	}
 	if named {
@@ -653,12 +1011,25 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 	if m.Forwarded {
 		b.fwd.Width = min(fwdW, boxW-2*padX)
 	}
-	right := boxW - padX
 	if m.FromMe {
 		b.ticks = walk.Rectangle{X: right - s(tickW), Y: metaY, Width: s(tickW), Height: s(metaH)}
 		right = b.ticks.X - s(3)
 	}
 	b.time = walk.Rectangle{X: right - timeW, Y: metaY, Width: timeW, Height: s(metaH)}
+	if len(actions) > 0 {
+		if len(actions) == 2 && len([]rune(actions[0].label)) <= 14 && len([]rune(actions[1].label)) <= 14 {
+			half := boxW / 2
+			actions[0].rect = walk.Rectangle{X: 0, Y: y, Width: half, Height: s(actionBtnH)}
+			actions[1].rect = walk.Rectangle{X: half, Y: y, Width: boxW - half, Height: s(actionBtnH)}
+			y += s(actionBtnH)
+		} else {
+			for k := range actions {
+				actions[k].rect = walk.Rectangle{X: 0, Y: y, Width: boxW, Height: s(actionBtnH)}
+				y += s(actionBtnH)
+			}
+		}
+		b.actions = actions
+	}
 
 	if len(m.Reactions) > 0 {
 		b.reactText = reactionLabel(m.Reactions)
@@ -679,10 +1050,18 @@ func (l *chatLayout) layout(m *store.Message, named bool, ms measurer, album []s
 		b.box.X = l.width - s(bubbleEdge) - boxW
 	}
 	for _, r := range []*walk.Rectangle{&b.name, &b.fwd, &b.text, &b.thumb, &b.card, &b.time, &b.ticks, &b.quotedBox,
-		&b.linkCard, &b.linkThumb, &b.linkTitle, &b.linkDesc, &b.linkDomain, &b.reacts} {
+		&b.linkCard, &b.linkThumb, &b.linkTitle, &b.linkDesc, &b.linkDomain, &b.reacts, &b.pollTitleRect, &b.pollSubRect} {
 		if r.Width > 0 {
 			r.X += b.box.X
 		}
+	}
+	for k := range b.pollRows {
+		b.pollRows[k].rect.X += b.box.X
+		b.pollRows[k].check.X += b.box.X
+		b.pollRows[k].bar.X += b.box.X
+	}
+	for k := range b.actions {
+		b.actions[k].rect.X += b.box.X
 	}
 	return b
 }

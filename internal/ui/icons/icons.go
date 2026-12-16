@@ -55,6 +55,9 @@ const (
 	IconForward   // curved arrow on: forward a message
 	IconEdit      // pencil: edit a message
 	IconFolder    // a file folder: show a file in Explorer
+	IconPhone     // phone handset: voice call
+	IconCalendar  // calendar: event or scheduled call
+	IconTag       // price tag: product or order
 )
 
 const (
@@ -181,7 +184,15 @@ var definitions = map[Icon][]op{
 	IconForward:   {poly(15, 5, 20, 10, 15, 15), poly(20, 10, 11, 10, 7, 11, 4.5, 13.5, 3.5, 17, 3.5, 19)},
 	IconFolder:    {poly(3.5, 5.5, 9.5, 5.5, 11.5, 8, 20.5, 8, 20.5, 19, 3.5, 19, 3.5, 5.5)},
 	IconEdit:      {poly(4, 20, 4.5, 16, 15.5, 5, 19, 8.5, 8, 19.5, 4, 20), poly(13, 7.5, 16.5, 11)},
-	IconTrash:     {poly(4, 6.5, 20, 6.5), poly(9.5, 6.5, 9.5, 4, 14.5, 4, 14.5, 6.5), poly(6, 6.5, 7, 20, 17, 20, 18, 6.5), poly(10, 10, 10, 16.5), poly(14, 10, 14, 16.5)},
+	IconTrash: {poly(4, 6.5, 20, 6.5), poly(9.5, 6.5, 9.5, 4, 14.5, 4, 14.5, 6.5), poly(6, 6.5, 7, 20, 17, 20, 18, 6.5), poly(10, 10, 10, 16.5), poly(14, 10, 14, 16.5)},
+	IconPhone: {poly(5.5, 4, 9, 4, 10.5, 8, 8.5, 10, 10.5, 13.5, 14, 15.5, 16, 13.5, 20, 15, 20, 18.5, 18, 20, 13.5, 19.5, 9.5, 16.5, 6.5, 13.5, 4.5, 9.5, 4, 5.5, 5.5, 4)},
+	IconCalendar: {
+		poly(4, 5.5, 20, 5.5, 20, 20, 4, 20, 4, 5.5),
+		poly(4, 9.5, 20, 9.5),
+		poly(8.5, 3.5, 8.5, 7),
+		poly(15.5, 3.5, 15.5, 7),
+	},
+	IconTag: {poly(3.5, 11.5, 11.5, 3.5, 20.5, 3.5, 20.5, 12.5, 12.5, 20.5, 3.5, 11.5), ellipse(15, 6.5, 2.5, 2.5)},
 }
 
 func speaker() op { return poly(3, 9.5, 7, 9.5, 12, 5, 12, 19, 7, 14.5, 3, 14.5, 3, 9.5) }

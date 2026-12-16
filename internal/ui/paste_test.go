@@ -1,6 +1,9 @@
 package ui
 
 import (
+	"bytes"
+	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"slices"
@@ -82,6 +85,69 @@ func TestPastedBitmapIsSavedAsAPNG(t *testing.T) {
 	}
 	if r, _, b, _ := img.At(5, 3).RGBA(); r>>8 != 250 || b>>8 != 10 {
 		t.Fatalf("other pixel = r %d b %d, want red", r>>8, b>>8)
+	}
+}
+
+func TestLargePastedBitmapIsSavedAsAPNG(t *testing.T) {
+	// Large bitmaps (> a few MB) span multiple Windows VM regions on Go's heap; GetDIBits
+	// fails on non-contiguous Go slices, so saveBitmapPNG must read them through a single
+	// OS-allocated buffer.
+	const w, h = 1920, 1080
+	dc := win.GetDC(0)
+	bmp := win.CreateCompatibleBitmap(dc, w, h)
+	win.ReleaseDC(0, dc)
+	if bmp == 0 {
+		t.Fatal("CreateCompatibleBitmap failed")
+	}
+	defer win.DeleteObject(win.HGDIOBJ(bmp))
+
+	path, err := saveBitmapPNG(bmp, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cfg, err := png.DecodeConfig(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Width != w || cfg.Height != h {
+		t.Fatalf("saved %dx%d, want %dx%d", cfg.Width, cfg.Height, w, h)
+	}
+}
+
+func TestSavePNGBytes(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	src.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 128})
+	src.SetNRGBA(1, 1, color.NRGBA{R: 0, G: 255, B: 0, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatal(err)
+	}
+	// GlobalSize can exceed the PNG stream length; trailing NULs must be ignored.
+	raw := append(buf.Bytes(), 0, 0, 0, 0)
+
+	path, err := savePNGBytes(raw, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := png.Decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, a := got.At(0, 0).RGBA(); a>>8 != 128 {
+		t.Fatalf("alpha = %d, want 128", a>>8)
+	}
+	if _, err := savePNGBytes([]byte("not a png"), t.TempDir()); err == nil {
+		t.Fatal("expected error for invalid PNG bytes")
 	}
 }
 

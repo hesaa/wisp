@@ -4,8 +4,12 @@ import (
 	"testing"
 
 	"github.com/lxn/walk"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"google.golang.org/protobuf/proto"
 
+	"wa-go/internal/store"
 	"wa-go/internal/ui/icons"
+	"wa-go/internal/whatsapp"
 )
 
 func TestLinkPopupItems(t *testing.T) {
@@ -154,5 +158,189 @@ func TestDispatchUIMarshalsOffThread(t *testing.T) {
 	runOnUI(nil, func() { ranNil = true })
 	if !ranNil {
 		t.Error("runOnUI(nil) did not execute callback")
+	}
+}
+
+func TestActionCardPopupsAndLayout(t *testing.T) {
+	// Contact popup model with two phone checks
+	cm, phones := newContactPopupModel([]whatsapp.ContactEntry{{
+		DisplayName: "Budi",
+		Phones:      []string{"+628111", "+628222"},
+	}})
+	if len(phones) != 2 || len(cm.items) != 4 {
+		t.Fatalf("contact popup = phones:%v items:%d", phones, len(cm.items))
+	}
+	if !cm.applyContactPhoneCheck("+628111", true, "Budi", "628111@s.whatsapp.net") {
+		t.Fatal("applyContactPhoneCheck(true) returned false")
+	}
+	if !cm.applyContactPhoneCheck("+628222", false, "", "") {
+		t.Fatal("applyContactPhoneCheck(false) returned false")
+	}
+	if len(cm.items) != 3 || cm.items[0].action != popupChatWith || cm.items[0].label != "Chat with Budi" {
+		t.Fatalf("contact popup items = %+v", cm.items)
+	}
+
+	// Group invite link popup & GroupInvite popup
+	glm := newLinkPopupModel("https://chat.whatsapp.com/Abc123")
+	if len(glm.items) != 3 || glm.items[0].action != popupChecking {
+		t.Fatalf("group link popup initial = %+v", glm.items)
+	}
+	if !glm.applyLinkGroupPreview("Abc123", whatsapp.GroupPreview{JID: "g@g.us", Name: "Team", MemberCount: 8}, nil) {
+		t.Fatal("applyLinkGroupPreview failed")
+	}
+	if glm.items[0].action != popupJoinGroup || glm.items[0].label != "Join Team (8)" {
+		t.Fatalf("group link popup resolved = %+v", glm.items[0])
+	}
+
+	gim := newGroupInvitePopupModel("g@g.us", "inv@s.whatsapp.net", "Code1", "Old", 99)
+	if !gim.applyGroupInvitePreview(whatsapp.GroupPreview{JID: "g@g.us", Name: "New Name", MemberCount: 5}, nil) {
+		t.Fatal("applyGroupInvitePreview failed")
+	}
+	if gim.items[1].action != popupJoinGroup || gim.items[1].label != "Join New Name" {
+		t.Fatalf("group invite popup resolved = %+v", gim.items)
+	}
+
+	// Location popup
+	locm := newLocationPopupModel(-6.2, 106.8, "https://maps.google.com/?q=-6.200000,106.800000")
+	if len(locm.items) != 3 || locm.items[2].action != popupCopyCoords {
+		t.Fatalf("location popup = %+v", locm.items)
+	}
+
+	// Poll selection toggle
+	tallies := []whatsapp.PollOptionTally{
+		{Name: "A", Count: 1, Voted: true},
+		{Name: "B", Count: 0, Voted: false},
+	}
+	if got := togglePollSelection(tallies, 1, "B"); len(got) != 1 || got[0] != "B" {
+		t.Fatalf("single-choice switch = %v", got)
+	}
+	if got := togglePollSelection(tallies, 1, "A"); len(got) != 0 {
+		t.Fatalf("single-choice unvote = %v", got)
+	}
+	if got := togglePollSelection(tallies, 0, "B"); len(got) != 2 || got[0] != "A" || got[1] != "B" {
+		t.Fatalf("multi-choice add = %v", got)
+	}
+
+	// Action card layout + copytext
+	locMeta, _ := proto.Marshal(&waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+		Name: proto.String("Monas"), DegreesLatitude: proto.Float64(-6.17539), DegreesLongitude: proto.Float64(106.82715),
+	}})
+	msg := store.Message{Type: "location", Body: "Location: Monas\nhttps://maps.google.com/?q=-6.175390,106.827150", MediaMeta: locMeta}
+	info, err := parseMedia(&msg)
+	if err != nil || !info.actionCard || kindOf(&msg, info) != kindCard {
+		t.Fatalf("parseMedia/kindOf(location) = %+v, kind=%v, err=%v", info, kindOf(&msg, info), err)
+	}
+	if needsDownload(msg) {
+		t.Fatal("location action card must not require media download")
+	}
+	if got := messageText(msg); got != msg.Body {
+		t.Fatalf("messageText(location) = %q, want %q", got, msg.Body)
+	}
+
+	// Event, product, order, and call cards
+	evtMeta, _ := proto.Marshal(&waE2E.Message{EventMessage: &waE2E.EventMessage{
+		Name: proto.String("Demo"), JoinLink: proto.String("https://call.whatsapp.com/xyz"),
+	}})
+	evtMsg := store.Message{Type: "event", Body: "Event: Demo", MediaMeta: evtMeta}
+	evtInfo, err := parseMedia(&evtMsg)
+	if err != nil || !evtInfo.actionCard || kindOf(&evtMsg, evtInfo) != kindCard || !isClickableCard("event") {
+		t.Fatalf("event card = %+v, err=%v", evtInfo, err)
+	}
+	em := newEventPopupModel("https://call.whatsapp.com/xyz", evtMsg.Body)
+	if len(em.items) != 3 || em.items[0].action != popupOpenLink {
+		t.Fatalf("event popup = %+v", em.items)
+	}
+
+	callMeta, _ := proto.Marshal(&waE2E.Message{CallLogMesssage: &waE2E.CallLogMessage{
+		IsVideo: proto.Bool(true), CallOutcome: waE2E.CallLogMessage_MISSED.Enum(),
+	}})
+	callMsg := store.Message{Type: "call", Body: "Video call · Missed", MediaMeta: callMeta}
+	callInfo, err := parseMedia(&callMsg)
+	if err != nil || !callInfo.actionCard || !callInfo.video || kindOf(&callMsg, callInfo) != kindCard || isClickableCard("call") {
+		t.Fatalf("call card = %+v, err=%v", callInfo, err)
+	}
+
+	// Security notice popup & poll selectable mode hint
+	secNotice := "Your security code with Budi Santoso changed. Click to learn more."
+	if !isSecuritySystemNotice(secNotice) || isSecuritySystemNotice("Ordinary system notice") {
+		t.Fatal("isSecuritySystemNotice mismatch")
+	}
+	sm := newSecurityInfoPopupModel(secNotice)
+	if len(sm.items) != 4 || sm.cur != 3 || sm.items[3].action != popupCopyCoords || sm.items[3].raw != secNotice {
+		t.Fatalf("security popup = %+v (cur=%d)", sm.items, sm.cur)
+	}
+	pmPoll := newPollPopupModel("p1", "Lunch?", 1, tallies)
+	if pmPoll.items[0].label != "Lunch? · Select one" {
+		t.Fatalf("poll popup header = %q", pmPoll.items[0].label)
+	}
+
+	// Code token extraction & message popup Copy code action
+	codes := extractCodeTokens("Use `482910` or `Morning` and ignore `482910`")
+	if len(codes) != 2 || codes[0] != "482910" || codes[1] != "Morning" {
+		t.Fatalf("extractCodeTokens = %v", codes)
+	}
+	otpMsg := store.Message{Type: "text", Body: "Your OTP\n- *Copy code*: `482910`"}
+	otpMenu := messagePopupModel(otpMsg, bubble{kind: kindText}, nil, msgActs{})
+	foundCopyOTP := false
+	for _, it := range otpMenu.items {
+		if it.action == popupCopyCoords && it.label == "Copy 482910" && it.raw == "482910" {
+			foundCopyOTP = true
+		}
+	}
+	if !foundCopyOTP {
+		t.Fatalf("expected Copy 482910 item in message popup: %+v", otpMenu.items)
+	}
+
+	// Rich layout: inline poll rows + footer buttons + ListMessage drawer
+	pollMeta, _ := proto.Marshal(&waE2E.Message{PollCreationMessageV3: &waE2E.PollCreationMessage{
+		Name:                   proto.String("Lunch?"),
+		SelectableOptionsCount: proto.Uint32(1),
+		Options:                []*waE2E.PollCreationMessage_Option{{OptionName: proto.String("Ramen")}, {OptionName: proto.String("Pizza")}},
+	}})
+	pollMsg := store.Message{
+		ID: "p-ui", AccountID: "acct1", ChatJID: "g@g.us", Type: "poll",
+		Body: "Poll: Lunch?\n• Ramen\n• Pizza", MediaMeta: pollMeta,
+		PollVotes: []store.PollVote{{VoterJID: "acct1@s.whatsapp.net", OptionHashes: whatsapp.PollOptionHashes([]string{"Ramen"})}},
+	}
+	listMeta, _ := proto.Marshal(&waE2E.Message{ListMessage: &waE2E.ListMessage{
+		Title: proto.String("Support"), Description: proto.String("Pick a topic"), ButtonText: proto.String("View options"),
+		Sections: []*waE2E.ListMessage_Section{{
+			Title: proto.String("Billing"),
+			Rows:  []*waE2E.ListMessage_Row{{Title: proto.String("Invoice"), Description: proto.String("PDF")}},
+		}},
+	}})
+	listMsg := store.Message{ID: "l-ui", Type: "text", Body: "fallback", MediaMeta: listMeta}
+	payMeta, _ := proto.Marshal(&waE2E.Message{RequestPaymentMessage: &waE2E.RequestPaymentMessage{
+		CurrencyCodeIso4217: proto.String("USD"), Amount1000: proto.Uint64(25000),
+		NoteMessage: &waE2E.Message{Conversation: proto.String("Dinner")},
+	}})
+	payMsg := store.Message{ID: "pay-ui", Type: "text", Body: "*Payment request: USD 25*", MediaMeta: payMeta}
+
+	var lay chatLayout
+	lay.update([]store.Message{pollMsg, listMsg, payMsg}, 640, 96, &monoMeasurer{})
+	pb := lay.cache["p-ui"]
+	if len(pb.pollRows) != 2 || !pb.pollRows[0].voted || pb.pollRows[0].fillW <= 0 || !pb.pollRows[0].single || len(pb.actions) != 1 || pb.actions[0].label != "View votes" {
+		t.Fatalf("poll layout = rows:%+v actions:%+v", pb.pollRows, pb.actions)
+	}
+	lb := lay.cache["l-ui"]
+	if lb.kind != kindText || len(lb.actions) != 1 || lb.actions[0].kind != actionListMenu || lb.actions[0].label != "View options" {
+		t.Fatalf("list layout = kind:%v actions:%+v", lb.kind, lb.actions)
+	}
+	lmList := newListMenuPopupModel(*lb.info.rich)
+	if len(lmList.items) != 3 || lmList.items[2].raw != "Invoice" || lmList.items[2].label != "Invoice — PDF" {
+		t.Fatalf("list menu popup = %+v", lmList.items)
+	}
+	payB := lay.cache["pay-ui"]
+	if payB.kind != kindCard || len(payB.actions) != 2 || payB.actions[0].label != "Pay" || payB.actions[1].label != "Decline" {
+		t.Fatalf("payment layout = kind:%v actions:%+v", payB.kind, payB.actions)
+	}
+
+	// StatusQuotedMessage renders real quotedBox header instead of markdown blockquote
+	sqMeta, _ := proto.Marshal(&waE2E.Message{StatusQuotedMessage: &waE2E.StatusQuotedMessage{Text: proto.String("Where was this photo taken?")}})
+	sqMsg := store.Message{ID: "sq-ui", Type: "text", Body: "fallback", MediaMeta: sqMeta}
+	lay.update([]store.Message{sqMsg}, 640, 96, &monoMeasurer{})
+	sqB := lay.cache["sq-ui"]
+	if sqB.quotedBox.Width <= 0 || sqB.quotedSender != "Status" {
+		t.Fatalf("StatusQuotedMessage quotedBox = %+v sender=%q", sqB.quotedBox, sqB.quotedSender)
 	}
 }

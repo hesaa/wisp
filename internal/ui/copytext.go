@@ -28,6 +28,22 @@ func mediaLabel(m store.Message, info mediaInfo) string {
 		return "[Audio]"
 	case "document":
 		return "[Document: " + cmp.Or(info.name, m.Body, "Document") + "]"
+	case "contact":
+		return "[Contact: " + cmp.Or(info.name, "Contact") + "]"
+	case "group_invite":
+		return "[Group invite: " + cmp.Or(info.name, "Group invite") + "]"
+	case "location":
+		return "[Location: " + cmp.Or(info.name, "Location") + "]"
+	case "poll":
+		return "[Poll: " + cmp.Or(info.name, "Poll") + "]"
+	case "call":
+		return "[" + cmp.Or(info.name, "Call") + "]"
+	case "event":
+		return "[Event: " + cmp.Or(info.name, "Event") + "]"
+	case "product":
+		return "[Product: " + cmp.Or(info.name, "Product") + "]"
+	case "order":
+		return "[Order: " + cmp.Or(info.name, "Order") + "]"
 	}
 	return ""
 }
@@ -43,6 +59,9 @@ func messageText(m store.Message, d ...*Directory) string {
 	text, _, muted := bubbleText(&m, info, dir)
 	if muted {
 		return ""
+	}
+	if info.actionCard && m.Body != "" {
+		return m.Body
 	}
 	return cmp.Or(text, mediaLabel(m, info))
 }

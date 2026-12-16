@@ -48,6 +48,11 @@ type Backend interface {
 	Forward(ctx context.Context, msg store.Message, toChatJID string) (store.Message, error)
 	Archive(ctx context.Context, accountID, chatJID string, archive bool, lastTS int64) error
 	CheckPhones(ctx context.Context, accountID string, phones []string) (map[string]whatsapp.PhoneStatus, error)
+	VotePoll(ctx context.Context, poll store.Message, optionNames []string) error
+	PreviewGroupInvite(ctx context.Context, accountID, groupJID, inviterJID, code string, exp int64) (whatsapp.GroupPreview, error)
+	JoinGroupInvite(ctx context.Context, accountID, groupJID, inviterJID, code string, exp int64, name string) (string, error)
+	PreviewGroupLink(ctx context.Context, accountID, code string) (whatsapp.GroupPreview, error)
+	JoinGroupLink(ctx context.Context, accountID, code, name string) (string, error)
 	SendMedia(ctx context.Context, accountID, chatJID, path, caption string, reply *store.Message) (store.Message, error)
 	SendGIF(ctx context.Context, accountID, chatJID, mp4Path string, preview []byte, w, h int) (store.Message, error)
 	SetTyping(ctx context.Context, accountID, chatJID string, composing bool) error
@@ -329,6 +334,11 @@ func (a *App) build() error {
 	a.chat.OnOpenLink(a.openLink)
 	a.chat.OnCheckPhone(a.resolvePhone)
 	a.chat.OnOpenPhoneChat(func(jid, _ string) { a.openChat(a.v.active, jid, "") }) // names resolve as for any chat
+	a.chat.OnPreviewGroupInvite(a.previewGroupInvite)
+	a.chat.OnJoinGroupInvite(a.joinGroupInvite)
+	a.chat.OnPreviewGroupLink(a.previewGroupLink)
+	a.chat.OnJoinGroupLink(a.joinGroupLink)
+	a.chat.OnVotePoll(a.votePoll)
 	a.chat.OnNeedLinkPreview(func(m store.Message) {
 		link := linkify.FirstURL(m.Body)
 		a.needPreview(link, false, func(p store.LinkPreview) {

@@ -10,8 +10,11 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -366,6 +369,96 @@ func TestArchiveFromAnotherDevice(t *testing.T) {
 		chats, err := db.ListChats(acctA)
 		if err != nil || len(chats) != 1 || chats[0].Archived != archived {
 			t.Fatalf("chats %+v (%v), want alice archived=%t", chats, err, archived)
+		}
+	}
+}
+
+func TestIdentityChangeCreatesSecuritySystemMessage(t *testing.T) {
+	m, db := newTestManager(t)
+	var got []any
+	m.AddListener(func(e any) { got = append(got, e) })
+	ctx := context.Background()
+	fa := &fakeClient{}
+	budi := types.NewJID("6281234567890", types.DefaultUserServer)
+
+	m.peopleMu.Lock()
+	m.people[acctA+" "+budi.String()] = store.Person{PushName: "Budi Santoso"}
+	m.peopleMu.Unlock()
+
+	if err := m.handleEvent(ctx, acctA, fa, &events.IdentityChange{
+		JID:       budi,
+		Timestamp: time.Unix(2000, 0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := db.GetChatMessages(acctA, budi.String(), 0)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("expected 1 security system message, got %+v (err=%v)", msgs, err)
+	}
+	want := "Your security code with Budi Santoso changed. Click to learn more."
+	if msgs[0].Type != "system" || msgs[0].Body != want || msgs[0].Status != store.StatusRead {
+		t.Fatalf("unexpected security system message: %+v", msgs[0])
+	}
+	if len(got) == 0 {
+		t.Fatal("expected emitted MessageEvent")
+	}
+}
+
+func TestHistorySyncSecurityStubsCreateSystemMessages(t *testing.T) {
+	m, db := newTestManager(t)
+	ctx := context.Background()
+	fa := &fakeClient{}
+	budi := types.NewJID("6281234567890", types.DefaultUserServer)
+
+	m.peopleMu.Lock()
+	m.people[acctA+" "+budi.String()] = store.Person{PushName: "Budi"}
+	m.peopleMu.Unlock()
+
+	hist := &events.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{{
+				ID: proto.String(budi.String()),
+				Messages: []*waHistorySync.HistorySyncMsg{
+					{Message: &waWeb.WebMessageInfo{
+						Key:              &waCommon.MessageKey{ID: proto.String("stub-e2e"), RemoteJID: proto.String(budi.String())},
+						MessageTimestamp: proto.Uint64(100),
+						MessageStubType:  waWeb.WebMessageInfo_E2E_ENCRYPTED.Enum(),
+					}},
+					{Message: &waWeb.WebMessageInfo{
+						Key:              &waCommon.MessageKey{ID: proto.String("stub-id"), RemoteJID: proto.String(budi.String())},
+						MessageTimestamp: proto.Uint64(101),
+						MessageStubType:  waWeb.WebMessageInfo_E2E_IDENTITY_CHANGED.Enum(),
+					}},
+					{Message: &waWeb.WebMessageInfo{
+						Key:              &waCommon.MessageKey{ID: proto.String("stub-dev"), RemoteJID: proto.String(budi.String())},
+						MessageTimestamp: proto.Uint64(102),
+						MessageStubType:  waWeb.WebMessageInfo_E2E_DEVICE_CHANGED.Enum(),
+					}},
+					{Message: &waWeb.WebMessageInfo{
+						Key:              &waCommon.MessageKey{ID: proto.String("stub-trust"), RemoteJID: proto.String(budi.String())},
+						MessageTimestamp: proto.Uint64(103),
+						MessageStubType:  waWeb.WebMessageInfo_IDENTITY_TRUST_MARKED.Enum(),
+					}},
+				},
+			}},
+		},
+	}
+	if err := m.ingestHistory(ctx, acctA, fa, hist); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := db.GetChatMessages(acctA, budi.String(), 0)
+	if err != nil || len(msgs) != 4 {
+		t.Fatalf("got %d messages (%v): %+v", len(msgs), err, msgs)
+	}
+	wantBodies := []string{
+		"You verified Budi's security code. Click to learn more.",
+		"Budi changed their device or security code. Click to learn more.",
+		"Your security code with Budi changed. Click to learn more.",
+		"Messages and calls are end-to-end encrypted. Click to learn more.",
+	}
+	for i, want := range wantBodies {
+		if msgs[i].Type != "system" || msgs[i].Body != want {
+			t.Fatalf("msg[%d] = (%q, %q), want (%q, %q)", i, msgs[i].Type, msgs[i].Body, "system", want)
 		}
 	}
 }

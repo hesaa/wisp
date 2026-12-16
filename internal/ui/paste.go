@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"image/png"
@@ -13,6 +14,21 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 )
+
+var (
+	pRegisterClipboardFormat = user32.NewProc("RegisterClipboardFormatW")
+	pGlobalSize              = kernel32Dll.NewProc("GlobalSize")
+	cfPNG                    = registerClipboardFormat("PNG")
+)
+
+func registerClipboardFormat(name string) uint32 {
+	p, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0
+	}
+	r, _, _ := pRegisterClipboardFormat.Call(uintptr(unsafe.Pointer(p)))
+	return uint32(r)
+}
 
 // Sending files without the Attach button: Ctrl+V in the message box with files copied in Explorer,
 // or a copied picture (a screenshot, "Copy image"), offers them in a preview (attachpreview.go)
@@ -101,10 +117,21 @@ func clipboardItems(owner win.HWND) []attachItem {
 		}
 		return items
 	}
-	if win.IsClipboardFormatAvailable(win.CF_BITMAP) && !win.IsClipboardFormatAvailable(win.CF_UNICODETEXT) {
-		path, err := saveBitmapPNG(win.HBITMAP(win.GetClipboardData(win.CF_BITMAP)), os.TempDir())
-		if err != nil {
-			logErr("pasted picture", err)
+	if !win.IsClipboardFormatAvailable(win.CF_UNICODETEXT) {
+		var path string
+		var err error
+		if cfPNG != 0 && win.IsClipboardFormatAvailable(cfPNG) {
+			if raw, ok := clipboardGlobalBytes(cfPNG); ok {
+				path, err = savePNGBytes(raw, os.TempDir())
+			}
+		}
+		if path == "" && win.IsClipboardFormatAvailable(win.CF_BITMAP) {
+			path, err = saveBitmapPNG(win.HBITMAP(win.GetClipboardData(win.CF_BITMAP)), os.TempDir())
+		}
+		if path == "" {
+			if err != nil {
+				logErr("pasted picture", err)
+			}
 			return nil
 		}
 		it := newAttachItem(path, true)
@@ -112,6 +139,41 @@ func clipboardItems(owner win.HWND) []attachItem {
 		return []attachItem{it}
 	}
 	return nil
+}
+
+func clipboardGlobalBytes(fmtID uint32) ([]byte, bool) {
+	h := win.HGLOBAL(win.GetClipboardData(fmtID))
+	if h == 0 {
+		return nil, false
+	}
+	sz, _, _ := pGlobalSize.Call(uintptr(h))
+	if sz == 0 || sz > 64<<20 {
+		return nil, false
+	}
+	ptr := win.GlobalLock(h)
+	if ptr == nil {
+		return nil, false
+	}
+	defer win.GlobalUnlock(h)
+	src := unsafe.Slice((*byte)(ptr), int(sz))
+	out := make([]byte, len(src))
+	copy(out, src)
+	return out, true
+}
+
+func savePNGBytes(raw []byte, dir string) (string, error) {
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxFullPixels/cfg.Height {
+		return "", fmt.Errorf("ui: refusing to save a %dx%d picture", cfg.Width, cfg.Height)
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	return encodePNGFile(img, dir)
 }
 
 // saveBitmapPNG writes bitmap bmp (not freed: the clipboard owns a pasted one) as a PNG in dir and
@@ -125,18 +187,29 @@ func saveBitmapPNG(bmp win.HBITMAP, dir string) (string, error) {
 	if w <= 0 || h <= 0 || w > maxFullPixels/h {
 		return "", fmt.Errorf("ui: refusing to save a %dx%d picture", w, h)
 	}
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	// GetDIBits requires a single contiguous VM region; large Go heap slices can span chunks.
 	var bi win.BITMAPINFO // 32-bit pixels, top row first
 	bi.BmiHeader = win.BITMAPINFOHEADER{BiSize: uint32(unsafe.Sizeof(bi.BmiHeader)), BiWidth: int32(w), BiHeight: -int32(h), BiPlanes: 1, BiBitCount: 32, BiCompression: win.BI_RGB}
 	dc := win.GetDC(0)
-	n := win.GetDIBits(dc, bmp, 0, uint32(h), &img.Pix[0], &bi, win.DIB_RGB_COLORS)
-	win.ReleaseDC(0, dc)
-	if n == 0 {
+	defer win.ReleaseDC(0, dc)
+	var bits unsafe.Pointer
+	dib := win.CreateDIBSection(dc, &bi.BmiHeader, win.DIB_RGB_COLORS, &bits, 0, 0)
+	if dib == 0 || bits == nil {
+		return "", fmt.Errorf("ui: allocating bitmap buffer failed")
+	}
+	defer win.DeleteObject(win.HGDIOBJ(dib))
+	if win.GetDIBits(dc, bmp, 0, uint32(h), (*byte)(bits), &bi, win.DIB_RGB_COLORS) == 0 {
 		return "", fmt.Errorf("ui: reading the bitmap failed")
 	}
-	for i := 0; i < len(img.Pix); i += 4 { // BGRX to opaque RGBA
-		img.Pix[i], img.Pix[i+2], img.Pix[i+3] = img.Pix[i+2], img.Pix[i], 0xff
+	pix := unsafe.Slice((*byte)(bits), w*h*4)
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(pix); i += 4 { // BGRX to opaque RGBA
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = pix[i+2], pix[i+1], pix[i], 0xff
 	}
+	return encodePNGFile(img, dir)
+}
+
+func encodePNGFile(img image.Image, dir string) (string, error) {
 	f, err := os.CreateTemp(dir, "wisp-paste-*.png")
 	if err != nil {
 		return "", err

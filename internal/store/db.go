@@ -9,7 +9,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 8
+const schemaVersion = 9
 
 // unread_count is deliberately not stored on chats: it is derived from messages,
 // so it cannot drift from the data.
@@ -121,6 +121,18 @@ const schemaV8 = `
 ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;`
 
+// One row per voter per poll: their selected option SHA-256 hex hashes, newest by ts (unix ms).
+const schemaV9 = `
+CREATE TABLE poll_votes (
+	account_id   TEXT NOT NULL,
+	chat_jid     TEXT NOT NULL,
+	poll_id      TEXT NOT NULL,
+	voter_jid    TEXT NOT NULL,
+	options_json TEXT NOT NULL DEFAULT '[]',
+	ts           INTEGER NOT NULL,
+	PRIMARY KEY (account_id, chat_jid, poll_id, voter_jid)
+);`
+
 // DB wraps the SQLite handle.
 type DB struct{ sql *sql.DB }
 
@@ -199,6 +211,11 @@ func (d *DB) migrate() error {
 	}
 	if v < 8 {
 		if _, err := tx.Exec(schemaV8); err != nil {
+			return err
+		}
+	}
+	if v < 9 {
+		if _, err := tx.Exec(schemaV9); err != nil {
 			return err
 		}
 	}

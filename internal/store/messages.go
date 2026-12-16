@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -47,6 +48,7 @@ type Message struct {
 	LinkURL, LinkCanonical, LinkTitle, LinkDesc string
 	LinkThumb                                   []byte
 	Reactions                                   []Reaction // current reactions, one per sender
+	PollVotes                                   []PollVote // current poll votes, one per voter
 	Edited                                      bool       // its author changed its text after sending
 	Forwarded                                   bool       // sent on from another chat
 }
@@ -57,6 +59,14 @@ type Reaction struct {
 	ChatJID, MessageID string // only set on updates
 	SenderJID, Emoji   string
 	TS                 int64 // unix ms the sender reacted; only set on updates
+}
+
+// PollVote is one voter's current selections on a poll message (OptionHashes are lowercase hex SHA-256).
+type PollVote struct {
+	ChatJID, PollID string // only set on updates
+	VoterJID        string
+	OptionHashes    []string
+	TS              int64 // unix ms the voter voted; only set on updates
 }
 
 // Chat is a sidebar row.
@@ -187,6 +197,9 @@ func (d *DB) DeleteMessage(accountID, chatJID, id string) (bool, error) {
 	if _, err := tx.Exec(`DELETE FROM reactions WHERE account_id = ? AND chat_jid = ? AND message_id = ?`, accountID, chatJID, id); err != nil {
 		return false, err
 	}
+	if _, err := tx.Exec(`DELETE FROM poll_votes WHERE account_id = ? AND chat_jid = ? AND poll_id = ?`, accountID, chatJID, id); err != nil {
+		return false, err
+	}
 	return n > 0, tx.Commit()
 }
 
@@ -239,21 +252,32 @@ const messageCols = `id, chat_jid, account_id, sender_jid, timestamp, message_ty
 		link_url, link_canonical, link_title, link_desc, link_thumb, edited, forwarded,
 		(SELECT group_concat(r.sender_jid || char(31) || r.emoji, char(30)) FROM reactions r
 			WHERE r.account_id = messages.account_id AND r.chat_jid = messages.chat_jid AND r.message_id = messages.id
-			AND r.emoji <> '')`
+			AND r.emoji <> ''),
+		(SELECT group_concat(v.voter_jid || char(31) || v.options_json, char(30)) FROM poll_votes v
+			WHERE v.account_id = messages.account_id AND v.chat_jid = messages.chat_jid AND v.poll_id = messages.id
+			AND v.options_json <> '[]')`
 
 func scanMessages(rows *sql.Rows) ([]Message, error) {
 	out := []Message{}
 	for rows.Next() {
 		var m Message
-		var reactions sql.NullString
+		var reactions, pollVotes sql.NullString
 		if err := rows.Scan(&m.ID, &m.ChatJID, &m.AccountID, &m.SenderJID, &m.Timestamp, &m.Type, &m.Body, &m.MediaPath, &m.Status, &m.FromMe, &m.MediaMeta,
 			&m.WireChatJID, &m.WireSenderJID, &m.ExpiresAt, &m.Mentions, &m.QuotedID, &m.QuotedSender, &m.QuotedBody, &m.QuotedType,
-			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &m.Edited, &m.Forwarded, &reactions); err != nil {
+			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &m.Edited, &m.Forwarded, &reactions, &pollVotes); err != nil {
 			return nil, err
 		}
 		for r := range strings.SplitSeq(reactions.String, rowSep) {
 			if sender, emoji, ok := strings.Cut(r, fieldSep); ok {
 				m.Reactions = append(m.Reactions, Reaction{SenderJID: sender, Emoji: emoji})
+			}
+		}
+		for v := range strings.SplitSeq(pollVotes.String, rowSep) {
+			if voter, rawJSON, ok := strings.Cut(v, fieldSep); ok {
+				var hashes []string
+				if json.Unmarshal([]byte(rawJSON), &hashes) == nil && len(hashes) > 0 {
+					m.PollVotes = append(m.PollVotes, PollVote{VoterJID: voter, OptionHashes: hashes})
+				}
 			}
 		}
 		out = append(out, m)
@@ -309,19 +333,20 @@ func (d *DB) MessageSender(accountID, chatJID, id string) (string, error) {
 }
 
 // ReviseMessage rewrites a stored message's body after an edit. A non-empty msgType (a
-// delete-for-everyone) also replaces its type and unlinks its media (keys and cached path; the
-// cached file stays on disk). The link preview becomes link, the edit's own (zero for none), so
-// no card outlives the text it was made for. It reports whether the row changed.
-func (d *DB) ReviseMessage(accountID, chatJID, id, msgType, body string, link LinkPreview) (bool, error) {
+// delete-for-everyone) also replaces its type, clears its mentions, and unlinks its media (keys and
+// cached path; the cached file stays on disk). The link preview becomes link, the edit's own (zero
+// for none), so no card outlives the text it was made for. It reports whether the row changed.
+func (d *DB) ReviseMessage(accountID, chatJID, id, msgType, body, mentions string, link LinkPreview) (bool, error) {
 	res, err := d.sql.Exec(`UPDATE messages SET body = ?4,
 		edited = CASE WHEN ?5 = '' THEN 1 ELSE edited END,
 		message_type = COALESCE(NULLIF(?5, ''), message_type),
 		media_meta = CASE WHEN ?5 = '' THEN media_meta ELSE x'' END,
 		media_path = CASE WHEN ?5 = '' THEN media_path ELSE '' END,
+		mentions = CASE WHEN ?5 = '' THEN ?11 ELSE '' END,
 		link_url = ?6, link_canonical = ?7, link_title = ?8, link_desc = ?9, link_thumb = COALESCE(?10, x'')
 		WHERE account_id = ?1 AND chat_jid = ?2 AND id = ?3
-		AND (body <> ?4 OR message_type <> COALESCE(NULLIF(?5, ''), message_type))`,
-		accountID, chatJID, id, body, msgType, link.URL, link.Canonical, link.Title, link.Desc, link.Thumb)
+		AND (body <> ?4 OR message_type <> COALESCE(NULLIF(?5, ''), message_type) OR mentions <> CASE WHEN ?5 = '' THEN ?11 ELSE '' END)`,
+		accountID, chatJID, id, body, msgType, link.URL, link.Canonical, link.Title, link.Desc, link.Thumb, mentions)
 	if err != nil {
 		return false, err
 	}
@@ -348,6 +373,46 @@ func (d *DB) SetReactions(accountID string, rs []Reaction) (int64, error) {
 	var changed int64
 	for _, r := range rs {
 		res, err := up.Exec(accountID, r.ChatJID, r.MessageID, r.SenderJID, r.Emoji, r.TS)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		changed += n
+	}
+	return changed, tx.Commit()
+}
+
+// SetPollVotes records poll vote updates of accountID, each replacing its voter's selections unless
+// the stored vote is newer. Returns how many rows changed.
+func (d *DB) SetPollVotes(accountID string, vs []PollVote) (int64, error) {
+	if len(vs) == 0 {
+		return 0, nil
+	}
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	up, err := tx.Prepare(`INSERT INTO poll_votes (account_id, chat_jid, poll_id, voter_jid, options_json, ts) VALUES (?,?,?,?,?,?)
+		ON CONFLICT DO UPDATE SET options_json = excluded.options_json, ts = excluded.ts
+		WHERE excluded.ts >= poll_votes.ts AND (excluded.options_json <> poll_votes.options_json OR excluded.ts > poll_votes.ts)`)
+	if err != nil {
+		return 0, err
+	}
+	defer up.Close()
+	var changed int64
+	for _, v := range vs {
+		raw, err := json.Marshal(v.OptionHashes)
+		if err != nil {
+			return 0, err
+		}
+		if v.OptionHashes == nil {
+			raw = []byte("[]")
+		}
+		res, err := up.Exec(accountID, v.ChatJID, v.PollID, v.VoterJID, string(raw), v.TS)
 		if err != nil {
 			return 0, err
 		}
@@ -464,6 +529,46 @@ func (d *DB) NameChatIfUnnamed(accountID, jid, name string) error {
 		ON CONFLICT(account_id, jid) DO UPDATE SET name = CASE WHEN name = '' THEN excluded.name ELSE name END`,
 		accountID, jid, name)
 	return err
+}
+
+// AccountIDs returns distinct account IDs present in chats or messages.
+func (d *DB) AccountIDs() ([]string, error) {
+	rows, err := d.sql.Query(`SELECT DISTINCT account_id FROM chats UNION SELECT DISTINCT account_id FROM messages ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
+// DeleteChat removes a chat and all of its stored messages, reactions, and poll votes.
+func (d *DB) DeleteChat(accountID, chatJID string) error {
+	tx, err := d.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM poll_votes WHERE account_id = ? AND chat_jid = ?`,
+		`DELETE FROM reactions WHERE account_id = ? AND chat_jid = ?`,
+		`DELETE FROM messages WHERE account_id = ? AND chat_jid = ?`,
+		`DELETE FROM chats WHERE account_id = ? AND jid = ?`,
+	} {
+		if _, err := tx.Exec(q, accountID, chatJID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Story is a contact with recent status updates, for the stories strip.

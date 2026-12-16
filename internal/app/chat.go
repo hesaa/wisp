@@ -1001,6 +1001,79 @@ func (a *App) onUI(fn func()) {
 	a.mw.Synchronize(fn)
 }
 
+// votePoll submits the user's selected options for poll m.
+func (a *App) votePoll(m store.Message, optionNames []string) {
+	if a.locked || !replyAllowed(m, a.v.open, a.v.loaded) {
+		return
+	}
+	a.sendOff("Vote not sent", func(ctx context.Context) error { return a.mgr.VotePoll(ctx, m, optionNames) }, netTimeout, nil)
+}
+
+// previewGroupInvite fetches group metadata for a GroupInviteMessage off the UI thread.
+func (a *App) previewGroupInvite(groupJID, inviterJID, code string, exp int64, done func(whatsapp.GroupPreview, error)) {
+	acct := a.v.active
+	if a.locked || a.mgr == nil || acct == "" {
+		done(whatsapp.GroupPreview{}, errors.New("offline"))
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(a.bg, netTimeout)
+		defer cancel()
+		p, err := a.mgr.PreviewGroupInvite(ctx, acct, groupJID, inviterJID, code, exp)
+		a.onUI(func() { done(p, err) })
+	}()
+}
+
+// joinGroupInvite accepts a GroupInviteMessage off the UI thread and opens the group chat.
+func (a *App) joinGroupInvite(groupJID, inviterJID, code string, exp int64, name string) {
+	a.joinGroupAsync(name, func(ctx context.Context, acct string) (string, error) {
+		return a.mgr.JoinGroupInvite(ctx, acct, groupJID, inviterJID, code, exp, name)
+	})
+}
+
+// previewGroupLink fetches group metadata for a chat.whatsapp.com invite code off the UI thread.
+func (a *App) previewGroupLink(code string, done func(whatsapp.GroupPreview, error)) {
+	acct := a.v.active
+	if a.locked || a.mgr == nil || acct == "" {
+		done(whatsapp.GroupPreview{}, errors.New("offline"))
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(a.bg, netTimeout)
+		defer cancel()
+		p, err := a.mgr.PreviewGroupLink(ctx, acct, code)
+		a.onUI(func() { done(p, err) })
+	}()
+}
+
+// joinGroupLink joins a group from a chat.whatsapp.com invite code and opens the group chat.
+func (a *App) joinGroupLink(code, name string) {
+	a.joinGroupAsync(name, func(ctx context.Context, acct string) (string, error) {
+		return a.mgr.JoinGroupLink(ctx, acct, code, name)
+	})
+}
+
+func (a *App) joinGroupAsync(name string, join func(ctx context.Context, acct string) (string, error)) {
+	acct := a.v.active
+	if a.locked || a.mgr == nil || acct == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(a.bg, netTimeout)
+		defer cancel()
+		joinedJID, err := join(ctx, acct)
+		a.onUI(func() {
+			if err != nil {
+				log.Printf("app: join group: %v", err)
+				a.alert("Could not join group: " + err.Error())
+				return
+			}
+			a.reloadList(acct)
+			a.openChat(acct, joinedJID, name)
+		})
+	}()
+}
+
 // resolvePhone answers whether raw is a WhatsApp number: at once for a known chat or contact, else
 // by asking WhatsApp off the UI thread. done runs on the UI thread; nothing is asked behind the lock.
 func (a *App) resolvePhone(raw string, done func(registered bool, display, jid string)) {
