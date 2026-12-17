@@ -259,6 +259,102 @@ func crlf(s string) string {
 	return strings.ReplaceAll(s, "\n", "\r\n")
 }
 
+// imageDIBBytes encodes img as a bottom-up 32-bit BI_RGB DIB (CF_DIB), compositing any
+// transparent pixels onto white so apps that ignore DIB alpha do not show black.
+func imageDIBBytes(img *image.RGBA) ([]byte, error) {
+	if img == nil {
+		return nil, fmt.Errorf("ui: no image to copy")
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || w > maxFullPixels/h {
+		return nil, fmt.Errorf("ui: refusing to copy a %dx%d picture", w, h)
+	}
+	hdr := win.BITMAPINFOHEADER{
+		BiSize:        uint32(unsafe.Sizeof(win.BITMAPINFOHEADER{})),
+		BiWidth:       int32(w),
+		BiHeight:      int32(h),
+		BiPlanes:      1,
+		BiBitCount:    32,
+		BiCompression: win.BI_RGB,
+	}
+	hdrSize := int(hdr.BiSize)
+	out := make([]byte, hdrSize+w*h*4)
+	copy(out[:hdrSize], unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), hdrSize))
+	for y := 0; y < h; y++ {
+		srcOff := img.PixOffset(b.Min.X, b.Min.Y+y)
+		dstOff := hdrSize + (h-1-y)*w*4
+		for x := 0; x < w; x++ {
+			r, g, bl, a := img.Pix[srcOff], img.Pix[srcOff+1], img.Pix[srcOff+2], img.Pix[srcOff+3]
+			if a < 0xff {
+				bg := 0xff - a
+				r = byte(min(0xff, int(r)+int(bg)))
+				g = byte(min(0xff, int(g)+int(bg)))
+				bl = byte(min(0xff, int(bl)+int(bg)))
+			}
+			out[dstOff], out[dstOff+1], out[dstOff+2], out[dstOff+3] = bl, g, r, 0xff
+			srcOff += 4
+			dstOff += 4
+		}
+	}
+	return out, nil
+}
+
+func imagePNGBytes(img image.Image) ([]byte, error) {
+	if img == nil {
+		return nil, fmt.Errorf("ui: no image to copy")
+	}
+	var buf bytes.Buffer
+	if err := (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func setClipboardGlobal(fmtID uint32, data []byte) error {
+	h := win.GlobalAlloc(win.GMEM_MOVEABLE, uintptr(len(data)))
+	if h == 0 {
+		return fmt.Errorf("ui: allocating clipboard memory failed")
+	}
+	ptr := win.GlobalLock(h)
+	if ptr == nil {
+		win.GlobalFree(h)
+		return fmt.Errorf("ui: locking clipboard memory failed")
+	}
+	copy(unsafe.Slice((*byte)(ptr), len(data)), data)
+	win.GlobalUnlock(h)
+	if win.SetClipboardData(fmtID, win.HANDLE(h)) == 0 {
+		win.GlobalFree(h)
+		return fmt.Errorf("ui: setting clipboard format %d failed", fmtID)
+	}
+	return nil
+}
+
+// copyImageDataToClipboard replaces the clipboard with the picture's DIB and PNG representations.
+func copyImageDataToClipboard(owner win.HWND, dib, pngBytes []byte) error {
+	if len(dib) == 0 && len(pngBytes) == 0 {
+		return fmt.Errorf("ui: no image data to copy")
+	}
+	if !win.OpenClipboard(owner) {
+		return fmt.Errorf("ui: could not open clipboard")
+	}
+	defer win.CloseClipboard()
+	if !win.EmptyClipboard() {
+		return fmt.Errorf("ui: could not empty clipboard")
+	}
+	if len(dib) > 0 {
+		if err := setClipboardGlobal(win.CF_DIB, dib); err != nil {
+			return err
+		}
+	}
+	if cfPNG != 0 && len(pngBytes) > 0 {
+		if err := setClipboardGlobal(cfPNG, pngBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // offer shows items in the preview and, confirmed, hands the sendable ones to OnAttach.
 func (b *InputBar) offer(items []attachItem) {
 	reply := b.reply

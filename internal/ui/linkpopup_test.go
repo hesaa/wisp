@@ -343,4 +343,34 @@ func TestActionCardPopupsAndLayout(t *testing.T) {
 	if sqB.quotedBox.Width <= 0 || sqB.quotedSender != "Status" {
 		t.Fatalf("StatusQuotedMessage quotedBox = %+v sender=%q", sqB.quotedBox, sqB.quotedSender)
 	}
+
+	// Deleted original popup & View original menu item
+	revPlain := store.Message{ID: "r-plain", Type: "revoked", Body: "This message was deleted"}
+	if hasDeletedOriginal(revPlain) {
+		t.Fatal("plain revoked message must not report hasDeletedOriginal")
+	}
+	revOrig := store.Message{
+		ID: "r-orig", Type: "revoked", Body: "This message was deleted",
+		DeletedOriginalType: "image", DeletedOriginalBody: "Secret photo caption", DeletedOriginalPath: "cache/pic.jpg",
+	}
+	if !hasDeletedOriginal(revOrig) {
+		t.Fatal("expected hasDeletedOriginal(revOrig) to be true")
+	}
+	pmOrig := messagePopupModel(revOrig, bubble{kind: kindText}, nil, msgActs{})
+	hasViewOrig := false
+	for _, it := range pmOrig.items {
+		if it.action == popupViewOriginal && it.label == "View original" {
+			hasViewOrig = true
+		}
+	}
+	if !hasViewOrig {
+		t.Fatalf("expected View original in message popup: %+v", pmOrig.items)
+	}
+	dm := newDeletedOriginalPopupModel(revOrig, true)
+	if len(dm.items) < 5 || dm.items[0].label != "Original deleted image" ||
+		dm.items[1].label != "Secret photo caption" ||
+		dm.items[2].action != popupCopyCoords || dm.items[2].raw != "Secret photo caption" ||
+		dm.items[3].action != popupOpenDeletedFile || dm.items[4].action != popupShowDeletedInFolder {
+		t.Fatalf("deleted original popup = %+v", dm.items)
+	}
 }

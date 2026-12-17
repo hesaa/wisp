@@ -221,3 +221,32 @@ func TestClickOpens(t *testing.T) {
 		}
 	}
 }
+
+func TestMediaViewHandleKeyCopy(t *testing.T) {
+	copies := 0
+	v := &MediaView{zoom: 1, state: mediaShown, onCopy: func() { copies++ }}
+
+	if !v.handleKey(walk.KeyC, true, false, false) || copies != 1 {
+		t.Fatalf("Ctrl+C when shown: handled=?, copies=%d, want 1", copies)
+	}
+	for _, tc := range []struct {
+		name             string
+		state            mediaState
+		ctrl, shift, alt bool
+	}{
+		{"plain C", mediaShown, false, false, false},
+		{"Ctrl+Shift+C", mediaShown, true, true, false},
+		{"Ctrl+Alt+C", mediaShown, true, false, true},
+		{"video", mediaVideo, true, false, false},
+		{"loading", mediaLoading, true, false, false},
+		{"downloading", mediaDownloading, true, false, false},
+	} {
+		v.state = tc.state
+		if v.handleKey(walk.KeyC, tc.ctrl, tc.shift, tc.alt) {
+			t.Errorf("%s: unexpectedly handled", tc.name)
+		}
+	}
+	if copies != 1 {
+		t.Errorf("copies = %d, want 1", copies)
+	}
+}

@@ -506,13 +506,20 @@ func (a *App) closing(canceled *bool, _ walk.CloseReason) {
 	})
 	a.showPage() // stops pairing while hidden
 	a.sendPresence(true)
-	trimMemory()
+	a.trimUI()
 }
 
 var (
 	kernel32DLL               = windows.NewLazySystemDLL("kernel32.dll")
 	pSetProcessWorkingSetSize = kernel32DLL.NewProc("SetProcessWorkingSetSize")
 )
+
+// trimUI releases decoded UI bitmap caches before returning unused heap and working-set memory.
+func (a *App) trimUI() {
+	a.avatars.Clear()
+	a.chat.ClearBitmaps()
+	trimMemory()
+}
 
 // trimMemory returns unused heap memory to the OS and trims the working set when idle in tray or minimised.
 func trimMemory() {
@@ -617,7 +624,7 @@ func (a *App) sizeChanged() {
 		a.sendPresence(m)
 		if m {
 			a.onHidden()
-			trimMemory()
+			a.trimUI()
 		} else {
 			a.onRestored()
 			a.retryLinkPreviews()
@@ -956,7 +963,7 @@ func (a *App) lockNow() {
 		a.showPage()
 	}
 	a.presence.appLock(true)
-	trimMemory()
+	a.trimUI()
 }
 
 // unlock checks pin against the stored hash, with the back-off for wrong tries. pin is not kept.

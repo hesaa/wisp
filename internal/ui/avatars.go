@@ -90,10 +90,26 @@ func (a *Avatars) Invalidate(jid string) {
 	}
 }
 
+// Clear disposes cached avatar bitmaps to free GDI/RAM while keeping wanted JIDs so missing
+// avatars are not re-requested when the window is restored.
+func (a *Avatars) Clear() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.disposeEntriesLocked()
+}
+
 // Dispose disposes all bitmaps in the cache.
 func (a *Avatars) Dispose() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.disposeEntriesLocked()
+	a.wanted = make(map[string]bool)
+}
+
+func (a *Avatars) disposeEntriesLocked() {
 	for el := a.order.Front(); el != nil; el = el.Next() {
 		if e, ok := el.Value.(avatarEntry); ok && e.bmp != nil {
 			e.bmp.Dispose()
@@ -101,7 +117,6 @@ func (a *Avatars) Dispose() {
 	}
 	a.items = make(map[string]*list.Element)
 	a.order.Init()
-	a.wanted = make(map[string]bool)
 }
 
 // Get returns the decoded avatar bitmap for jid at dpi, or nil if not cached.

@@ -9,7 +9,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 9
+const schemaVersion = 10
 
 // unread_count is deliberately not stored on chats: it is derived from messages,
 // so it cannot drift from the data.
@@ -133,6 +133,12 @@ CREATE TABLE poll_votes (
 	PRIMARY KEY (account_id, chat_jid, poll_id, voter_jid)
 );`
 
+// Preserve the last incoming message's original type, text, and cached path when deleted for everyone.
+const schemaV10 = `
+ALTER TABLE messages ADD COLUMN deleted_original_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN deleted_original_body TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN deleted_original_path TEXT NOT NULL DEFAULT '';`
+
 // DB wraps the SQLite handle.
 type DB struct{ sql *sql.DB }
 
@@ -216,6 +222,11 @@ func (d *DB) migrate() error {
 	}
 	if v < 9 {
 		if _, err := tx.Exec(schemaV9); err != nil {
+			return err
+		}
+	}
+	if v < 10 {
+		if _, err := tx.Exec(schemaV10); err != nil {
 			return err
 		}
 	}

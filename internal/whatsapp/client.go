@@ -113,9 +113,30 @@ func (c liveClient) AllContacts(ctx context.Context) (map[types.JID]types.Contac
 
 var _ waClient = liveClient{}
 
+type waWarnLogger struct {
+	module string
+}
+
+func (l waWarnLogger) Warnf(msg string, args ...any) {
+	log.Printf("whatsmeow [%s WARN]: "+msg, append([]any{l.module}, args...)...)
+}
+
+func (l waWarnLogger) Errorf(msg string, args ...any) {
+	log.Printf("whatsmeow [%s ERR]: "+msg, append([]any{l.module}, args...)...)
+}
+
+func (waWarnLogger) Infof(string, ...any)  {}
+func (waWarnLogger) Debugf(string, ...any) {}
+func (l waWarnLogger) Sub(module string) waLog.Logger {
+	if l.module != "" && module != "" {
+		module = l.module + "/" + module
+	}
+	return waWarnLogger{module: cmp.Or(module, l.module)}
+}
+
 // newClient creates a whatsmeow client for dev whose events are handled under its account ID.
 func (m *Manager) newClient(dev *wastore.Device) *whatsmeow.Client {
-	cli := whatsmeow.NewClient(dev, waLog.Noop)
+	cli := whatsmeow.NewClient(dev, waWarnLogger{module: "client"})
 	if err := cli.SetProxyAddress(m.proxyAddress()); err != nil {
 		panic(err) // unreachable: SetProxy keeps only addresses ValidateProxy accepted
 	}
@@ -318,6 +339,8 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 		m.emit(PushNameEvent{AccountID: id})
 	case *events.IdentityChange:
 		return m.recordIdentityChange(ctx, id, cli, e)
+	case *events.UndecryptableMessage:
+		return m.recordUndecryptable(ctx, id, cli, e)
 	case *events.Picture:
 		log.Printf("whatsapp [%s]: picture recv jid=%s", id, e.JID)
 		jid := e.JID.ToNonAD().String()
@@ -362,6 +385,8 @@ func (m *Manager) handleEvent(ctx context.Context, id string, cli waClient, evt 
 	case *events.ClientOutdated:
 		log.Printf("whatsapp [%s]: client_outdated", id)
 		m.emit(ConnectionEvent{AccountID: id, State: StateFailed, Detail: "client outdated"})
+	case *events.OfflineSyncPreview, *events.OfflineSyncCompleted, *events.CallOffer, *events.CallRelayLatency, *events.CallTerminate, *events.CallAccept:
+		// informational sync / call signalling handled outside chat history
 	default:
 		log.Printf("whatsapp [%s]: unhandled_event type=%T", id, evt)
 	}
@@ -1303,6 +1328,36 @@ func (m *Manager) recordIdentityChange(ctx context.Context, id string, cli waCli
 		Timestamp: ts.Unix(),
 		Status:    store.StatusRead,
 	})
+}
+
+func (m *Manager) recordUndecryptable(ctx context.Context, id string, cli waClient, e *events.UndecryptableMessage) error {
+	if e == nil {
+		return nil
+	}
+	src := e.Info.MessageSource
+	if pn, err := pnSource(ctx, cli, src); err == nil {
+		src = pn
+	}
+	chat := src.Chat.ToNonAD()
+	sender := src.Sender.ToNonAD()
+	log.Printf("whatsapp [%s]: undecryptable recv id=%s chat=%s sender=%s unavailable=%t type=%q mode=%q",
+		id, e.Info.ID, chat, sender, e.IsUnavailable, e.UnavailableType, e.DecryptFailMode)
+	if e.IsUnavailable && e.UnavailableType == events.UnavailableTypeViewOnce && e.Info.ID != "" && !chat.IsEmpty() && !e.Info.IsFromMe {
+		ts := e.Info.Timestamp.Unix()
+		if ts <= 0 {
+			ts = time.Now().Unix()
+		}
+		return m.persist(store.Message{
+			AccountID: id,
+			ChatJID:   chat.String(),
+			ID:        e.Info.ID,
+			Type:      "system",
+			Body:      "View-once message (open on your phone)",
+			Timestamp: ts,
+			Status:    store.StatusRead,
+		})
+	}
+	return nil
 }
 
 func (m *Manager) stubSystemMessage(ctx context.Context, id string, cli waClient, chat types.JID, wm *waWeb.WebMessageInfo) (store.Message, bool) {

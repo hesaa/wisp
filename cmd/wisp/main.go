@@ -163,9 +163,9 @@ var giphyKey string
 const logLimit = 1 << 20
 
 func main() {
-	// Set a 64 MB soft memory limit so the Go runtime aggressively reclaims and returns
+	// Set a 40 MB soft memory limit so the Go runtime aggressively reclaims and returns
 	// memory to Windows before the heap can grow unchecked.
-	debug.SetMemoryLimit(64 * 1024 * 1024)
+	debug.SetMemoryLimit(40 * 1024 * 1024)
 	_ = setAppID(appUserModelID)
 	go ensureShortcut()
 	go ensureProtocol()
