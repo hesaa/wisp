@@ -120,3 +120,51 @@ func TestAvatarHarness200RowsMemory(t *testing.T) {
 		t.Errorf("memory growth %d bytes exceeded 4 MB", growth)
 	}
 }
+
+func TestAvatarsClearPreservesWanted(t *testing.T) {
+	root := t.TempDir()
+	c := media.New(root)
+	a := NewAvatars(c)
+	defer a.Dispose()
+	a.SetAccount("acc1")
+
+	wants := 0
+	a.OnWant(func(string) { wants++ })
+
+	// Seed one avatar on disk and leave one missing.
+	img := image.NewRGBA(image.Rect(0, 0, 96, 96))
+	img.Set(0, 0, color.RGBA{10, 20, 30, 255})
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	p := c.AvatarPath("acc1", "cached@s.whatsapp.net")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if bmp := a.Get("cached@s.whatsapp.net", 96); bmp == nil {
+		t.Fatal("expected cached avatar bitmap")
+	}
+	_ = a.Get("missing@s.whatsapp.net", 96)
+	if a.Len() != 1 {
+		t.Fatalf("Len() = %d, want 1", a.Len())
+	}
+
+	a.Clear()
+	if a.Len() != 0 {
+		t.Fatalf("after Clear(), Len() = %d, want 0", a.Len())
+	}
+
+	// Missing JID should still be remembered as wanted; cached JID re-decodes from disk.
+	_ = a.Get("missing@s.whatsapp.net", 96)
+	if wants != 1 {
+		t.Fatalf("wants = %d, want 1 (wanted map should survive Clear)", wants)
+	}
+	if bmp := a.Get("cached@s.whatsapp.net", 96); bmp == nil {
+		t.Fatal("expected cached avatar to re-decode from disk after Clear")
+	}
+}

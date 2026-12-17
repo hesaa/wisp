@@ -15,6 +15,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/proto/waWeb"
+	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -460,5 +461,56 @@ func TestHistorySyncSecurityStubsCreateSystemMessages(t *testing.T) {
 		if msgs[i].Type != "system" || msgs[i].Body != want {
 			t.Fatalf("msg[%d] = (%q, %q), want (%q, %q)", i, msgs[i].Type, msgs[i].Body, "system", want)
 		}
+	}
+}
+
+func TestDedupeDevicesKeepsHighestDevicePerUser(t *testing.T) {
+	j66 := types.NewJID(acctA, types.DefaultUserServer)
+	j66.Device = 66
+	j68 := types.NewJID(acctA, types.DefaultUserServer)
+	j68.Device = 68
+	other := types.NewJID(acctB, types.DefaultUserServer)
+	other.Device = 2
+
+	got := dedupeDevices([]*wastore.Device{
+		{ID: &j66},
+		{ID: &other},
+		{ID: &j68},
+		{},
+	})
+	if len(got) != 2 || got[0].ID.Device != 68 || got[1].ID.Device != 2 {
+		t.Fatalf("dedupeDevices = %+v", got)
+	}
+}
+
+func TestUndecryptableViewOnceCreatesNotice(t *testing.T) {
+	m, db := newTestManager(t)
+	ctx := context.Background()
+	fa := &fakeClient{}
+	rafli := types.NewJID("6285163675175", types.DefaultUserServer)
+
+	if err := m.handleEvent(ctx, acctA, fa, &events.UndecryptableMessage{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: rafli, Sender: rafli},
+			ID:            "vo-1",
+			Timestamp:     time.Unix(2000, 0),
+		},
+		IsUnavailable:   true,
+		UnavailableType: events.UnavailableTypeViewOnce,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.handleEvent(ctx, acctA, fa, &events.UndecryptableMessage{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: rafli, Sender: rafli},
+			ID:            "retry-1",
+			Timestamp:     time.Unix(2001, 0),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := db.GetChatMessages(acctA, rafli.String(), 0)
+	if err != nil || len(msgs) != 1 || msgs[0].Type != "system" || msgs[0].Body != "View-once message (open on your phone)" {
+		t.Fatalf("msgs = %+v, err=%v", msgs, err)
 	}
 }

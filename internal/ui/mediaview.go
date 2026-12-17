@@ -130,18 +130,18 @@ const (
 )
 
 // MediaView shows a chat's photos and stickers in the chat column: a top bar (back, sender and time,
-// zoom, Save as…, Open with…) over the picture, fitted, zoomed 1×–4× by the wheel around the
+// zoom, Copy, Save as…, Open with…) over the picture, fitted, zoomed 1×–4× by the wheel around the
 // pointer, Ctrl + / −, or a double-click, and dragged when zoomed. ← and → step through the chat's
-// photos and videos, 0 fits, Esc closes. The picture is decoded only while shown. Videos play in
-// video, over a control bar (Space plays or pauses, ← → seek 5 s, m mutes); GIFs play muted and
-// loop, without the bar. UI thread only.
+// photos and videos, 0 fits, Ctrl+C copies a shown picture, Esc closes. The picture is decoded only
+// while shown. Videos play in video, over a control bar (Space plays or pauses, ← → seek 5 s, m
+// mutes); GIFs play muted and loop, without the bar. UI thread only.
 type MediaView struct {
 	*walk.Composite
 	*kit
 	canvas             *walk.CustomWidget
 	video, ctrl        *walk.CustomWidget // the player's window and a video's control bar
 	who, when, zoomLbl *label
-	save, with         *button
+	copyBtn, save, with *button
 
 	play     mediaPlayer // nil while no video is open
 	stop     chan struct{}
@@ -166,6 +166,7 @@ type MediaView struct {
 	progress  int           // how far the download has come in percent; -1 until known
 	size      walk.Size     // the picture's pixels
 	gen       int           // per picture shown: a decode finished for another is dropped
+	copyGen   int           // per copy notice: a stale reset timer is dropped
 	zoom      float64
 	pan       walk.Point
 	dragging  bool
@@ -176,6 +177,7 @@ type MediaView struct {
 	onNeedMedia func(store.Message)
 	onCancel    func(store.Message)
 	onOpenWith  func(path string)
+	onCopy      func()
 }
 
 // NewMediaView creates the view in parent, hidden.
@@ -238,12 +240,16 @@ func (v *MediaView) build() error {
 	if err := v.zoomLbl.SetMinMaxSize(walk.Size{Width: 56, Height: fieldH}, walk.Size{Width: 56, Height: fieldH}); err != nil {
 		return err
 	}
+	if v.copyBtn, err = v.newButton(bar, "Copy", btnPlain, 80, v.copyImage); err != nil {
+		return err
+	}
 	if v.save, err = v.newButton(bar, "Save as…", btnPlain, 100, v.saveAs); err != nil {
 		return err
 	}
 	if v.with, err = v.newButton(bar, "Open with…", btnPlain, 110, v.openWith); err != nil {
 		return err
 	}
+	v.keys(v.copyBtn.CustomWidget, nil)
 	v.keys(v.save.CustomWidget, nil)
 	v.keys(v.with.CustomWidget, nil)
 	if v.canvas, err = newCanvas(v.Composite, v.paint); err != nil {
@@ -362,6 +368,12 @@ func (v *MediaView) Close() {
 }
 
 func (v *MediaView) drop() {
+	v.copyGen++
+	if v.copyBtn != nil && v.copyBtn.text != "Copy" {
+		v.copyBtn.text = "Copy"
+		announce(v.copyBtn, "Copy", "")
+		logErr("copy button repaint", v.copyBtn.Invalidate())
+	}
 	if v.bmp != nil {
 		v.bmp.Dispose()
 		v.bmp = nil
@@ -550,6 +562,7 @@ func (v *MediaView) update() {
 	v.who.set(v.sender(m), toneText)
 	v.when.set(mediaWhen(m.Timestamp, time.Now()), toneSecondary)
 	has := !needsDownload(m)
+	v.copyBtn.SetVisible(v.state == mediaShown)
 	v.save.SetVisible(has)
 	v.with.SetVisible(has)
 	kind := "Photo"
@@ -781,7 +794,10 @@ func (v *MediaView) centre() walk.Point {
 
 // key handles the view's keys wherever its focus is.
 func (v *MediaView) key(k walk.Key) bool {
-	ctrl := walk.ControlDown()
+	return v.handleKey(k, walk.ControlDown(), walk.ShiftDown(), walk.AltDown())
+}
+
+func (v *MediaView) handleKey(k walk.Key, ctrl, shift, alt bool) bool {
 	switch {
 	case k == walk.KeyEscape:
 		v.closed()
@@ -792,8 +808,10 @@ func (v *MediaView) key(k walk.Key) bool {
 		}
 		if prev >= 0 {
 			v.show(prev)
-			focusOn(v.area()) // Save as… may have gone
+			focusOn(v.area()) // Copy / Save as… may have gone
 		}
+	case ctrl && !shift && !alt && k == walk.KeyC && v.state == mediaShown:
+		v.triggerCopy()
 	case ctrl && (k == walk.KeyOEMPlus || k == walk.KeyAdd):
 		v.zoomBy(zoomStep, v.centre())
 	case ctrl && (k == walk.KeyOEMMinus || k == walk.KeySubtract):
@@ -872,6 +890,77 @@ func (v *MediaView) openWith() {
 	if m, ok := v.current(); ok && !needsDownload(m) && v.onOpenWith != nil {
 		v.onOpenWith(m.MediaPath)
 	}
+}
+
+func (v *MediaView) triggerCopy() {
+	if v.onCopy != nil {
+		v.onCopy()
+		return
+	}
+	v.copyImage()
+}
+
+// copyImage puts the displayed photo or sticker onto the Windows clipboard as DIB + PNG.
+func (v *MediaView) copyImage() {
+	m, ok := v.current()
+	if !ok || v.state != mediaShown || needsDownload(m) || v.canvas == nil {
+		return
+	}
+	gen, path := v.gen, m.MediaPath
+	go func() {
+		thumbSlot <- struct{}{}
+		img, err := decodeFull(path)
+		<-thumbSlot
+		var dib, pngBytes []byte
+		if err == nil {
+			dib, err = imageDIBBytes(img)
+		}
+		if err == nil {
+			pngBytes, err = imagePNGBytes(img)
+		}
+		v.canvas.Synchronize(func() { v.finishCopy(gen, dib, pngBytes, err) })
+	}()
+}
+
+func (v *MediaView) finishCopy(gen int, dib, pngBytes []byte, err error) {
+	if v.canvas.IsDisposed() || gen != v.gen {
+		return
+	}
+	if err == nil {
+		var owner win.HWND
+		if f := v.Form(); f != nil {
+			owner = f.Handle()
+		} else {
+			owner = v.canvas.Handle()
+		}
+		err = copyImageDataToClipboard(owner, dib, pngBytes)
+	}
+	if err != nil {
+		logErr("copy image", err)
+		logErr("copy image", Alert(v.Form(), v.pal, "Image not copied", err.Error()))
+		return
+	}
+	v.flashCopied()
+}
+
+func (v *MediaView) flashCopied() {
+	if v.copyBtn == nil {
+		return
+	}
+	v.copyGen++
+	gen := v.copyGen
+	v.copyBtn.text = "Copied"
+	announce(v.copyBtn, "Copied", "")
+	logErr("copy button repaint", v.copyBtn.Invalidate())
+	time.AfterFunc(1500*time.Millisecond, func() {
+		v.copyBtn.Synchronize(func() {
+			if gen == v.copyGen && !v.copyBtn.IsDisposed() {
+				v.copyBtn.text = "Copy"
+				announce(v.copyBtn, "Copy", "")
+				logErr("copy button repaint", v.copyBtn.Invalidate())
+			}
+		})
+	})
 }
 
 // saveAs copies the cached file to where the user picks.

@@ -564,6 +564,17 @@ func (v *ChatView) Messages() []store.Message { return v.msgs }
 // Focus gives the messages the keyboard.
 func (v *ChatView) Focus() { focusOn(v.canvas) }
 
+// ClearBitmaps disposes decoded thumbnail and link-preview bitmaps and stops running animations
+// to release GDI/RAM when hidden or locked; visible items re-decode from disk on the next paint.
+func (v *ChatView) ClearBitmaps() {
+	if v == nil {
+		return
+	}
+	v.stopAnims()
+	v.bitmaps.clear()
+	v.linkBitmaps.clear()
+}
+
 // SetChat shows a chat from its newest page (store.GetChatMessages page 0, newest first), scrolled
 // to the end. name is the chat's own name ("" for none).
 func (v *ChatView) SetChat(accountID, chatJID, name string, isGroup bool, firstPage []store.Message) {
@@ -1331,6 +1342,13 @@ func (v *ChatView) mouseDown(x, y int, b walk.MouseButton) {
 		v.openSecurityPopup(m)
 		return
 	}
+	if m.Type == "revoked" && hasDeletedOriginal(m) && n == 1 && mods == 0 {
+		v.setSel(textMark{}, textMark{})
+		pt := win.POINT{X: int32(x), Y: int32(y)}
+		win.ClientToScreen(v.canvas.Handle(), &pt)
+		v.openDeletedOriginalPopup(m, walk.Point{X: int(pt.X), Y: int(pt.Y)})
+		return
+	}
 	if n == 1 && mods == 0 {
 		ry := y - v.screenY(i)
 		for _, act := range bub.actions {
@@ -1826,6 +1844,9 @@ func messagePopupModel(m store.Message, b bubble, sender func(jid string) string
 		pm.bar, pm.own = quickReactions, ownReaction(&m)
 		pm.items = append(pm.items, popupItem{action: popupReact, icon: icons.IconEmoji, label: "React"})
 	}
+	if hasDeletedOriginal(m) {
+		pm.items = append(pm.items, popupItem{action: popupViewOriginal, icon: icons.IconExternal, label: "View original"})
+	}
 	urls, phones := messageLinkPhoneSpans(b)
 	for _, u := range urls {
 		open, cp := "Open link", "Copy link"
@@ -1988,6 +2009,8 @@ func (v *ChatView) openMessagePopup(i int, pt walk.Point) {
 		}
 	case popupPhoneActions:
 		v.showSpanPopup(spanTarget{kind: linkify.SpanPhone, raw: it.raw}, pt)
+	case popupViewOriginal:
+		v.openDeletedOriginalPopup(m, pt)
 	default:
 		v.spanAction(it)
 	}
@@ -2066,6 +2089,9 @@ func (v *ChatView) activate(m store.Message, open bool) {
 			v.openSecurityPopup(m)
 		}
 	case b.kind == kindText:
+		if open && m.Type == "revoked" && hasDeletedOriginal(m) {
+			v.openDeletedOriginalPopup(m, v.actionCardAnchor(m.ID))
+		}
 	case isClickableCard(m.Type):
 		if open {
 			v.openActionCardPopup(m)
@@ -2095,13 +2121,43 @@ func (v *ChatView) actionCardAnchor(id string) walk.Point {
 		return walk.Point{}
 	}
 	b := v.lay.cache[id]
-	x := b.card.X
+	x, yOff := b.card.X, b.card.Y+b.card.Height
 	if b.card.Width == 0 {
-		x = b.box.X
+		x, yOff = b.box.X, b.box.Height
 	}
-	pt := win.POINT{X: int32(x), Y: int32(v.screenY(i) + b.card.Y + b.card.Height)}
+	pt := win.POINT{X: int32(x), Y: int32(v.screenY(i) + yOff)}
 	win.ClientToScreen(v.canvas.Handle(), &pt)
 	return walk.Point{X: int(pt.X), Y: int(pt.Y)}
+}
+
+func (v *ChatView) openDeletedOriginalPopup(m store.Message, pt walk.Point) {
+	if !hasDeletedOriginal(m) {
+		return
+	}
+	fileExists := m.DeletedOriginalPath != "" && !media.Missing(m.DeletedOriginalPath)
+	it, picked := v.runPopup(newDeletedOriginalPopupModel(m, fileExists), pt, nil)
+	if !picked {
+		return
+	}
+	switch it.action {
+	case popupOpenDeletedFile:
+		if v.onOpenMedia != nil {
+			orig := m
+			orig.Type = cmp.Or(m.DeletedOriginalType, orig.Type)
+			orig.Body = m.DeletedOriginalBody
+			orig.MediaPath = m.DeletedOriginalPath
+			v.onOpenMedia(orig)
+		}
+	case popupShowDeletedInFolder:
+		if v.onShowInFolder != nil && m.DeletedOriginalPath != "" {
+			v.onShowInFolder(m.DeletedOriginalPath)
+		}
+	default:
+		v.spanAction(it)
+		if it.action == popupCopyCoords && it.raw != "" {
+			v.flash("Copied")
+		}
+	}
 }
 
 func (v *ChatView) openSecurityPopup(m store.Message) {

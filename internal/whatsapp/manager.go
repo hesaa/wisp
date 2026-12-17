@@ -218,7 +218,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("whatsapp: load sessions: %w", err)
 	}
-	for _, dev := range devices {
+	for _, dev := range dedupeDevices(devices) {
 		cli := m.newClient(dev)
 		cli.InitialAutoReconnect = true // app started offline: keep retrying in the background
 		id := dev.ID.User
@@ -230,6 +230,35 @@ func (m *Manager) Start(ctx context.Context) error {
 		}()
 	}
 	return nil
+}
+
+// dedupeDevices keeps at most one device per WhatsApp user ID (preferring the highest device ID
+// when stale companion entries share a session store) so Wisp never opens two sessions for one account.
+func dedupeDevices(devices []*waStore.Device) []*waStore.Device {
+	byUser := make(map[string]*waStore.Device, len(devices))
+	var order []string
+	for _, dev := range devices {
+		if dev == nil || dev.ID == nil || dev.ID.User == "" {
+			continue
+		}
+		id := dev.ID.User
+		if prev, ok := byUser[id]; ok {
+			if dev.ID.Device > prev.ID.Device {
+				log.Printf("whatsapp [%s]: ignoring duplicate device %s (keeping %s)", id, prev.ID, dev.ID)
+				byUser[id] = dev
+			} else {
+				log.Printf("whatsapp [%s]: ignoring duplicate device %s (keeping %s)", id, dev.ID, prev.ID)
+			}
+			continue
+		}
+		byUser[id] = dev
+		order = append(order, id)
+	}
+	out := make([]*waStore.Device, 0, len(order))
+	for _, id := range order {
+		out = append(out, byUser[id])
+	}
+	return out
 }
 
 // Pair starts linking a new phone. Render each item whose Event is whatsmeow.QRChannelEventCode as a
@@ -276,8 +305,12 @@ func (m *Manager) Accounts() []string {
 
 func (m *Manager) add(id string, cli waClient) {
 	m.mu.Lock()
+	old := m.accounts[id]
 	m.accounts[id] = cli
 	m.mu.Unlock()
+	if old != nil && old != cli {
+		go old.Disconnect()
+	}
 }
 
 // remove unregisters id unless a newer client (a re-pairing) has replaced cli.

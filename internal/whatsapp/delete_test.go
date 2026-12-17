@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 
 	"wa-go/internal/store"
 )
@@ -126,5 +128,32 @@ func TestDeleteForMeFromAnotherDevice(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != any(DeletedEvent{AccountID: acctA, ChatJID: alice.String(), ID: "e1"}) {
 		t.Errorf("events %v", got)
+	}
+}
+
+func TestIncomingRevokePreservesDeletedOriginal(t *testing.T) {
+	m, db := newTestManager(t)
+	fa := &fakeClient{}
+	if _, err := db.InsertMessage(store.Message{
+		ID: "in-1", AccountID: acctA, ChatJID: alice.String(), SenderJID: alice.String(),
+		Timestamp: 1000, Type: TypeText, Body: "meet at 5", Status: store.StatusReceived,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rev := incoming(alice, "rev-evt", "")
+	rev.Message = &waE2E.Message{ProtocolMessage: &waE2E.ProtocolMessage{
+		Type: waE2E.ProtocolMessage_REVOKE.Enum(),
+		Key:  &waCommon.MessageKey{ID: proto.String("in-1")},
+	}}
+	if err := m.handleEvent(ctx, acctA, fa, rev); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := db.GetMessage(acctA, alice.String(), "in-1")
+	if err != nil || !ok {
+		t.Fatalf("GetMessage = (%+v, %v, %v)", got, ok, err)
+	}
+	if got.Type != TypeRevoked || got.Body != revokedBody ||
+		got.DeletedOriginalType != TypeText || got.DeletedOriginalBody != "meet at 5" {
+		t.Fatalf("unexpected revoked row: %+v", got)
 	}
 }

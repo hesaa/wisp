@@ -808,3 +808,50 @@ func TestEditedAndForwardedFlags(t *testing.T) {
 		t.Errorf("edited mentions=%q, want %q", g.Mentions, "123@lid")
 	}
 }
+
+func TestReviseMessagePreservesIncomingDeletedOriginal(t *testing.T) {
+	db := openTest(t)
+	for _, m := range []Message{
+		{ID: "in-txt", ChatJID: "c1", AccountID: acct, SenderJID: "alice@s.whatsapp.net", Timestamp: 1000, Type: "text", Body: "secret plan", Status: StatusReceived},
+		{ID: "in-img", ChatJID: "c1", AccountID: acct, SenderJID: "alice@s.whatsapp.net", Timestamp: 1001, Type: "image", Body: "photo caption", MediaPath: "cache/pic.jpg", Status: StatusReceived},
+		{ID: "out-txt", ChatJID: "c1", AccountID: acct, SenderJID: "me@s.whatsapp.net", Timestamp: 1002, Type: "text", Body: "my typo", Status: StatusSent, FromMe: true},
+	} {
+		if _, err := db.InsertMessage(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if changed, err := db.ReviseMessage(acct, "c1", "in-txt", "revoked", "This message was deleted", "", LinkPreview{}); err != nil || !changed {
+		t.Fatalf("ReviseMessage(in-txt) = %v, %v", changed, err)
+	}
+	// Duplicate revoke must never overwrite the preserved original.
+	if changed, err := db.ReviseMessage(acct, "c1", "in-txt", "revoked", "This message was deleted", "", LinkPreview{}); err != nil || changed {
+		t.Fatalf("duplicate ReviseMessage(in-txt) = %v, %v", changed, err)
+	}
+	gotTxt, _, err := db.GetMessage(acct, "c1", "in-txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTxt.Type != "revoked" || gotTxt.Body != "This message was deleted" ||
+		gotTxt.DeletedOriginalType != "text" || gotTxt.DeletedOriginalBody != "secret plan" || gotTxt.DeletedOriginalPath != "" {
+		t.Fatalf("gotTxt = %+v", gotTxt)
+	}
+
+	if _, err := db.ReviseMessage(acct, "c1", "in-img", "revoked", "This message was deleted", "", LinkPreview{}); err != nil {
+		t.Fatal(err)
+	}
+	gotImg, _, _ := db.GetMessage(acct, "c1", "in-img")
+	if gotImg.Type != "revoked" || gotImg.MediaPath != "" ||
+		gotImg.DeletedOriginalType != "image" || gotImg.DeletedOriginalBody != "photo caption" || gotImg.DeletedOriginalPath != "cache/pic.jpg" {
+		t.Fatalf("gotImg = %+v", gotImg)
+	}
+
+	// Outgoing delete-for-everyone does not keep deleted_original_*.
+	if _, err := db.ReviseMessage(acct, "c1", "out-txt", "revoked", "This message was deleted", "", LinkPreview{}); err != nil {
+		t.Fatal(err)
+	}
+	gotOut, _, _ := db.GetMessage(acct, "c1", "out-txt")
+	if gotOut.DeletedOriginalType != "" || gotOut.DeletedOriginalBody != "" || gotOut.DeletedOriginalPath != "" {
+		t.Fatalf("outgoing revoke should not save original: %+v", gotOut)
+	}
+}

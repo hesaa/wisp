@@ -7,6 +7,26 @@ and CPU; closing the window keeps it running in the tray.
 
 Wisp is an independent project, not made by or affiliated with WhatsApp or Meta.
 
+## Live comparison
+
+Measured side by side on the same Windows 11 x64 machine (8 logical cores) via Windows Performance Counters:
+
+| Metric | Wisp (`wisp.exe`) | WhatsApp Web (`web.whatsapp.com`, 1 tab) |
+|---|---|---|
+| **Private Working Set (active)** | **48.1 MB** (`73.2 MB` total Working Set) | 523.8 MB (`617.6 MB` total; `674.6 MB` peak) |
+| **Private Working Set (tray idle)** | **3.0 MB** (`8.6 MB` total Working Set) | — |
+| **Idle CPU** | **0%** | 16.2% settled (107.0 peak in browser Task Manager) |
+| **Concurrency** | 25 threads, 0 web workers | 32–33 threads, 9 dedicated web workers |
+| **Binary size on disk** | 23.5 MB (`wisp.exe`) + 15.7 MB (`wisp-mcp.exe`) | Full browser runtime + tab cache |
+
+*Note: WhatsApp Web figures count only the single browser tab renderer process, excluding the browser's main and GPU processes.*
+
+## Gallery
+
+| Main Chat & Multi-Account Rail | Built-In Media Viewer | Privacy & Security Settings |
+|---|---|---|
+| ![Wisp main chat window](docs/images/wisp-chat.png) | ![Wisp media viewer](docs/images/wisp-media.png) | ![Wisp privacy settings](docs/images/wisp-privacy.png) |
+
 ## Prerequisites
 
 - Windows 10 or 11, x64
@@ -56,13 +76,13 @@ Videos and GIFs with embedded thumbnails show in-line preview bubbles with a pla
 a "GIF" badge; clicking opens the media viewer.
 ← and → step through the chat's photos and videos; Esc goes back to the chat. Zoom a photo with the
 mouse wheel, Ctrl + and Ctrl −, or a double-click; 0 fits it again. On a video, Space plays and
-pauses, Shift+← and Shift+→ skip 5 seconds, and m mutes. **Save as…** keeps a copy, and **Open
-with…** opens it in its usual program. Audio and documents open in their usual program, on
-double-click or Enter.
+pauses, Shift+← and Shift+→ skip 5 seconds, and m mutes. **Copy** (or Ctrl+C) copies a displayed
+photo or sticker to the clipboard, **Save as…** keeps a copy, and **Open with…** opens it in its
+usual program. Audio and documents open in their usual program, on double-click or Enter.
 
 Drag across message text to select it, then Ctrl+C to copy; Esc clears the selection. Ctrl+click,
 Shift+click or Shift+↑↓ pick whole messages, and Ctrl+C copies them. Right-click, the Menu key or
-Shift+F10 opens a menu with **Copy** and **Select**. Copying is text only.
+Shift+F10 opens a menu with **Copy** and **Select**. Message copying in the chat list is text only.
 
 ## People, pictures and details
 
@@ -124,3 +144,9 @@ under Linked devices on your phone (or use Log out in Settings first).
 - Old mentions in imported message history resolve only for contacts known to the directory.
 - Group members with a hidden number (LID) and no known name show as `Unknown`.
 - GIFs do not animate in the chat message list (click to play in the media viewer).
+
+## Roadmap: Further Optimization & Cross-Platform
+
+- **Release Direct2D/DirectWrite on extended tray idle:** Free Direct2D/DirectWrite render-target resources after prolonged tray idle to shrink active-to-tray private commit further beyond GDI bitmap and Go heap trimming.
+- **Tighter layout & scroll allocations:** Pool temporary text-measurement and virtualization buffers to keep GC pressure flat while scrolling large threads.
+- **Cross-platform support (Linux & macOS):** Wisp's core (`whatsmeow`, pure-Go SQLite, media caching, and `wisp-mcp`) already contains no Windows-only logic. Isolating the Win32 UI, tray, notifications, and app-lock hooks behind a platform UI interface will allow native Linux (GTK/Wayland) and macOS (AppKit) frontends on the same Go core without falling back to Electron.

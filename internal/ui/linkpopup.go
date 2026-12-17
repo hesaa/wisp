@@ -11,6 +11,7 @@ import (
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 
+	"wa-go/internal/store"
 	"wa-go/internal/theme"
 	"wa-go/internal/ui/icons"
 	"wa-go/internal/whatsapp"
@@ -60,6 +61,9 @@ const (
 	popupOpenGroup // open a group chat
 	popupVotePoll  // toggle/cast vote for a poll option (raw = option name, jid = poll ID)
 	popupCopyCoords
+	popupViewOriginal        // inspect preserved original content of a deleted message
+	popupOpenDeletedFile     // open preserved local media file of a deleted message
+	popupShowDeletedInFolder // show preserved local media file in Explorer
 )
 
 type popupItem struct {
@@ -418,6 +422,85 @@ func newRichInfoPopupModel(title, sub, payload string) *linkPopupModel {
 	m := &linkPopupModel{items: items}
 	m.cur = m.firstEnabled()
 	return m
+}
+
+func hasDeletedOriginal(m store.Message) bool {
+	return m.Type == "revoked" && (m.DeletedOriginalType != "" || m.DeletedOriginalBody != "" || m.DeletedOriginalPath != "")
+}
+
+func deletedOriginalHeader(typ string) string {
+	switch typ {
+	case "", "text":
+		return "Original deleted message"
+	case "group_invite":
+		return "Original deleted group invite"
+	default:
+		return "Original deleted " + typ
+	}
+}
+
+func wrapMenuLines(s string, maxRunes, maxLines int) []string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, para := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		para = strings.TrimSpace(para)
+		if para == "" {
+			continue
+		}
+		for len([]rune(para)) > maxRunes {
+			r := []rune(para)
+			cut := maxRunes
+			for i := maxRunes; i > maxRunes/2; i-- {
+				if r[i-1] == ' ' {
+					cut = i - 1
+					break
+				}
+			}
+			out = append(out, strings.TrimSpace(string(r[:cut])))
+			para = strings.TrimSpace(string(r[cut:]))
+			if len(out) >= maxLines {
+				return out
+			}
+		}
+		if para != "" {
+			out = append(out, para)
+			if len(out) >= maxLines {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func newDeletedOriginalPopupModel(m store.Message, fileExists bool) *linkPopupModel {
+	items := []popupItem{{
+		action:   popupInfo,
+		icon:     icons.IconChat,
+		label:    deletedOriginalHeader(m.DeletedOriginalType),
+		disabled: true,
+	}}
+	for _, line := range wrapMenuLines(m.DeletedOriginalBody, 42, 6) {
+		items = append(items, popupItem{action: popupInfo, label: line, disabled: true})
+	}
+	copyRaw := strings.TrimSpace(m.DeletedOriginalBody)
+	if copyRaw == "" && m.DeletedOriginalType != "" {
+		copyRaw = "[" + m.DeletedOriginalType + "]"
+	}
+	if copyRaw != "" {
+		items = append(items, popupItem{action: popupCopyCoords, icon: icons.IconCopy, label: "Copy original", raw: copyRaw})
+	}
+	if fileExists && m.DeletedOriginalPath != "" {
+		items = append(items,
+			popupItem{action: popupOpenDeletedFile, icon: icons.IconExternal, label: "Open saved file", raw: m.DeletedOriginalPath},
+			popupItem{action: popupShowDeletedInFolder, icon: icons.IconFolder, label: "Show in folder", raw: m.DeletedOriginalPath},
+		)
+	}
+	pm := &linkPopupModel{items: items}
+	pm.cur = pm.firstEnabled()
+	return pm
 }
 
 func newPhonePopupModel(raw string) *linkPopupModel {

@@ -2,8 +2,10 @@ package ui
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"os"
 	"slices"
@@ -161,5 +163,94 @@ func TestCRLF(t *testing.T) {
 		if got := crlf(in); got != want {
 			t.Errorf("crlf(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestImageDIBBytesAndRoundTripThroughGDI(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(2, 3, 6, 5)) // 4x2 with non-zero origin
+	src.SetNRGBA(2, 3, color.NRGBA{R: 10, G: 20, B: 250, A: 255})
+	src.SetNRGBA(3, 3, color.NRGBA{R: 0, G: 0, B: 0, A: 0})
+	src.SetNRGBA(4, 3, color.NRGBA{R: 255, G: 0, B: 0, A: 128})
+	src.SetNRGBA(5, 4, color.NRGBA{R: 250, G: 20, B: 10, A: 255})
+	rgba := image.NewRGBA(src.Bounds())
+	draw.Draw(rgba, rgba.Bounds(), src, src.Bounds().Min, draw.Src)
+
+	dib, err := imageDIBBytes(rgba)
+	if err != nil {
+		t.Fatalf("imageDIBBytes: %v", err)
+	}
+	hdrSize := int(unsafe.Sizeof(win.BITMAPINFOHEADER{}))
+	if len(dib) != hdrSize+4*2*4 {
+		t.Fatalf("dib len = %d, want %d", len(dib), hdrSize+4*2*4)
+	}
+	if w := int32(binary.LittleEndian.Uint32(dib[4:8])); w != 4 {
+		t.Fatalf("BiWidth = %d, want 4", w)
+	}
+	if h := int32(binary.LittleEndian.Uint32(dib[8:12])); h != 2 {
+		t.Fatalf("BiHeight = %d, want 2 (bottom-up)", h)
+	}
+
+	// Bottom-up DIB -> GDI HBITMAP -> saveBitmapPNG round-trip.
+	hdc := win.CreateCompatibleDC(0)
+	defer win.DeleteDC(hdc)
+	var bi win.BITMAPINFO
+	bi.BmiHeader = *(*win.BITMAPINFOHEADER)(unsafe.Pointer(&dib[0]))
+	var bits unsafe.Pointer
+	bmp := win.CreateDIBSection(hdc, &bi.BmiHeader, win.DIB_RGB_COLORS, &bits, 0, 0)
+	if bmp == 0 {
+		t.Fatal("CreateDIBSection failed")
+	}
+	defer win.DeleteObject(win.HGDIOBJ(bmp))
+	copy(unsafe.Slice((*byte)(bits), 4*2*4), dib[hdrSize:])
+
+	path, err := saveBitmapPNG(bmp, t.TempDir())
+	if err != nil {
+		t.Fatalf("saveBitmapPNG: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := png.Decode(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(x, y int, wr, wg, wb uint32) {
+		t.Helper()
+		r, g, b, a := got.At(x, y).RGBA()
+		if r>>8 != wr || g>>8 != wg || b>>8 != wb || a>>8 != 255 {
+			t.Errorf("pixel(%d,%d) = (%d,%d,%d,%d), want (%d,%d,%d,255)", x, y, r>>8, g>>8, b>>8, a>>8, wr, wg, wb)
+		}
+	}
+	check(0, 0, 10, 20, 250)  // opaque blue top-left
+	check(1, 0, 255, 255, 255) // transparent -> white
+	check(2, 0, 255, 127, 127) // 50% red over white
+	check(3, 1, 250, 20, 10)   // opaque red bottom-right
+
+	if _, err := imageDIBBytes(nil); err == nil {
+		t.Error("expected error for nil image")
+	}
+	if _, err := imageDIBBytes(image.NewRGBA(image.Rect(0, 0, 0, 2))); err == nil {
+		t.Error("expected error for empty image")
+	}
+}
+
+func TestImagePNGBytes(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	src.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 128})
+	raw, err := imagePNGBytes(src)
+	if err != nil {
+		t.Fatalf("imagePNGBytes: %v", err)
+	}
+	got, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("png.Decode: %v", err)
+	}
+	if _, _, _, a := got.At(0, 0).RGBA(); a>>8 != 128 {
+		t.Fatalf("alpha = %d, want 128", a>>8)
+	}
+	if _, err := imagePNGBytes(nil); err == nil {
+		t.Error("expected error for nil image")
 	}
 }

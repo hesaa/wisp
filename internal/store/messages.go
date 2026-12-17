@@ -51,6 +51,9 @@ type Message struct {
 	PollVotes                                   []PollVote // current poll votes, one per voter
 	Edited                                      bool       // its author changed its text after sending
 	Forwarded                                   bool       // sent on from another chat
+	DeletedOriginalType                         string     // original message_type saved on incoming delete-for-everyone
+	DeletedOriginalBody                         string     // original body/caption saved on incoming delete-for-everyone
+	DeletedOriginalPath                         string     // original cached MediaPath saved on incoming delete-for-everyone
 }
 
 // Reaction is one sender's emoji on a message. As an update (SetReactions), an empty Emoji removes
@@ -118,8 +121,9 @@ func (d *DB) insertChunk(msgs []Message) (int64, error) {
 	ins, err := tx.Prepare(`INSERT OR IGNORE INTO messages
 		(account_id, chat_jid, id, sender_jid, timestamp, message_type, body, media_path, status, from_me, media_meta,
 		 wire_chat_jid, wire_sender_jid, expires_at, mentions, quoted_id, quoted_sender, quoted_body, quoted_type,
-		 link_url, link_canonical, link_title, link_desc, link_thumb, forwarded)
-		VALUES (?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?)`) // COALESCE: a nil []byte binds as NULL
+		 link_url, link_canonical, link_title, link_desc, link_thumb, forwarded,
+		 deleted_original_type, deleted_original_body, deleted_original_path)
+		VALUES (?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, x''),?,?,?,?)`) // COALESCE: a nil []byte binds as NULL
 	if err != nil {
 		return 0, err
 	}
@@ -144,7 +148,8 @@ func (d *DB) insertChunk(msgs []Message) (int64, error) {
 	for _, m := range msgs {
 		res, err := ins.Exec(m.AccountID, m.ChatJID, m.ID, m.SenderJID, m.Timestamp, m.Type, m.Body, m.MediaPath, m.Status, m.FromMe, m.MediaMeta,
 			m.WireChatJID, m.WireSenderJID, m.ExpiresAt, m.Mentions, m.QuotedID, m.QuotedSender, m.QuotedBody, m.QuotedType,
-			m.LinkURL, m.LinkCanonical, m.LinkTitle, m.LinkDesc, m.LinkThumb, m.Forwarded)
+			m.LinkURL, m.LinkCanonical, m.LinkTitle, m.LinkDesc, m.LinkThumb, m.Forwarded,
+			m.DeletedOriginalType, m.DeletedOriginalBody, m.DeletedOriginalPath)
 		if err != nil {
 			return 0, err
 		}
@@ -250,6 +255,7 @@ func (d *DB) GetMessage(accountID, chatJID, id string) (m Message, ok bool, err 
 const messageCols = `id, chat_jid, account_id, sender_jid, timestamp, message_type, body, media_path, status, from_me, media_meta,
 		wire_chat_jid, wire_sender_jid, expires_at, mentions, quoted_id, quoted_sender, quoted_body, quoted_type,
 		link_url, link_canonical, link_title, link_desc, link_thumb, edited, forwarded,
+		deleted_original_type, deleted_original_body, deleted_original_path,
 		(SELECT group_concat(r.sender_jid || char(31) || r.emoji, char(30)) FROM reactions r
 			WHERE r.account_id = messages.account_id AND r.chat_jid = messages.chat_jid AND r.message_id = messages.id
 			AND r.emoji <> ''),
@@ -264,7 +270,8 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 		var reactions, pollVotes sql.NullString
 		if err := rows.Scan(&m.ID, &m.ChatJID, &m.AccountID, &m.SenderJID, &m.Timestamp, &m.Type, &m.Body, &m.MediaPath, &m.Status, &m.FromMe, &m.MediaMeta,
 			&m.WireChatJID, &m.WireSenderJID, &m.ExpiresAt, &m.Mentions, &m.QuotedID, &m.QuotedSender, &m.QuotedBody, &m.QuotedType,
-			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &m.Edited, &m.Forwarded, &reactions, &pollVotes); err != nil {
+			&m.LinkURL, &m.LinkCanonical, &m.LinkTitle, &m.LinkDesc, &m.LinkThumb, &m.Edited, &m.Forwarded,
+			&m.DeletedOriginalType, &m.DeletedOriginalBody, &m.DeletedOriginalPath, &reactions, &pollVotes); err != nil {
 			return nil, err
 		}
 		for r := range strings.SplitSeq(reactions.String, rowSep) {
@@ -334,11 +341,16 @@ func (d *DB) MessageSender(accountID, chatJID, id string) (string, error) {
 
 // ReviseMessage rewrites a stored message's body after an edit. A non-empty msgType (a
 // delete-for-everyone) also replaces its type, clears its mentions, and unlinks its media (keys and
-// cached path; the cached file stays on disk). The link preview becomes link, the edit's own (zero
-// for none), so no card outlives the text it was made for. It reports whether the row changed.
+// cached path; the cached file stays on disk). When an incoming message is revoked for everyone,
+// its original type, body, and cached media path are preserved in deleted_original_* so the user can
+// still inspect them. The link preview becomes link, the edit's own (zero for none), so no card
+// outlives the text it was made for. It reports whether the row changed.
 func (d *DB) ReviseMessage(accountID, chatJID, id, msgType, body, mentions string, link LinkPreview) (bool, error) {
 	res, err := d.sql.Exec(`UPDATE messages SET body = ?4,
 		edited = CASE WHEN ?5 = '' THEN 1 ELSE edited END,
+		deleted_original_type = CASE WHEN ?5 = 'revoked' AND from_me = 0 AND message_type <> 'revoked' THEN message_type ELSE deleted_original_type END,
+		deleted_original_body = CASE WHEN ?5 = 'revoked' AND from_me = 0 AND message_type <> 'revoked' THEN body ELSE deleted_original_body END,
+		deleted_original_path = CASE WHEN ?5 = 'revoked' AND from_me = 0 AND message_type <> 'revoked' THEN media_path ELSE deleted_original_path END,
 		message_type = COALESCE(NULLIF(?5, ''), message_type),
 		media_meta = CASE WHEN ?5 = '' THEN media_meta ELSE x'' END,
 		media_path = CASE WHEN ?5 = '' THEN media_path ELSE '' END,
